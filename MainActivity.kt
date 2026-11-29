@@ -34,9 +34,13 @@ import androidx.camera.video.VideoCapture
 import androidx.camera.video.VideoRecordEvent
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -44,12 +48,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
 import androidx.compose.material.icons.filled.Grid3x3
-import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
@@ -60,6 +63,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -69,6 +73,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.delay
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -84,7 +89,11 @@ private fun stamp(): String =
     SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
 
 private enum class ShootMode(val title: String) {
-    CINEMATIC("CINEMATIC"), VIDEO("VIDEO"), PHOTO("PHOTO")
+    CINEMATIC("CINEMATIC"), PHOTO("PHOTO"), VIDEO("VIDEO")
+}
+
+private enum class FlashMode(val label: String) {
+    OFF("OFF"), AUTO("AUTO"), ON("ON")
 }
 
 private enum class PhotoFilter(val title: String, val matrix: FloatArray) {
@@ -106,16 +115,14 @@ private enum class PhotoFilter(val title: String, val matrix: FloatArray) {
 }
 
 private data class LumaStrings(
-    val start: String, val tagline: String, val permission: String,
-    val ready: String, val settings: String, val language: String,
-    val glass: String, val glassDesc: String, val ratio: String,
-    val quality: String, val fps: String, val tools: String,
-    val filters: String, val exposure: String, val focus: String,
-    val liveClip: String, val liveDesc: String, val done: String,
-    val scan: String, val diagnostics: String, val close: String,
-    val galleryError: String, val photoFailed: String, val photoSaved: String,
-    val videoSaved: String, val videoFailed: String, val noTorch: String,
-    val torchFailed: String, val recording: String
+    val start: String, val tagline: String, val permission: String, val ready: String,
+    val settings: String, val language: String, val glass: String, val glassDesc: String,
+    val ratio: String, val quality: String, val fps: String, val tools: String,
+    val filters: String, val exposure: String, val focus: String, val liveClip: String,
+    val liveDesc: String, val done: String, val scan: String, val diagnostics: String,
+    val close: String, val galleryError: String, val photoFailed: String,
+    val photoSaved: String, val videoSaved: String, val videoFailed: String,
+    val noTorch: String, val torchFailed: String, val recording: String
 )
 
 private fun strings(en: Boolean) = if (en) LumaStrings(
@@ -123,8 +130,8 @@ private fun strings(en: Boolean) = if (en) LumaStrings(
     "Luma Settings", "LANGUAGE", "Liquid Glass", "Glass effect",
     "PHOTO ASPECT RATIO", "VIDEO RESOLUTION", "FRAME RATE", "TOOLS",
     "FILTER", "EXPOSURE", "FOCUS LOCK", "LIVE CLIP (EXPERIMENTAL)",
-    "Saves a separate MP4 clip; not a true Motion Photo.",
-    "DONE", "SCAN DEVICE COMPATIBILITY", "Device Diagnostics", "CLOSE",
+    "Saves a separate MP4 clip; not a true Motion Photo.", "DONE",
+    "SCAN DEVICE COMPATIBILITY", "Device Diagnostics", "CLOSE",
     "GALLERY UNAVAILABLE", "PHOTO FAILED", "PHOTO SAVED", "VIDEO SAVED",
     "VIDEO FAILED", "TORCH NOT SUPPORTED", "TORCH FAILED", "RECORDING"
 ) else LumaStrings(
@@ -132,8 +139,8 @@ private fun strings(en: Boolean) = if (en) LumaStrings(
     "Pengaturan Luma", "BAHASA", "Liquid Glass", "Efek kaca",
     "RASIO FOTO", "RESOLUSI VIDEO", "FRAME RATE", "TOOLS",
     "FILTER", "PENCAHAYAAN", "KUNCI FOKUS", "LIVE CLIP (EKSPERIMENTAL)",
-    "Menyimpan MP4 terpisah; bukan Motion Photo asli.",
-    "SELESAI", "SCAN KOMPATIBILITAS PERANGKAT", "Diagnostik Perangkat", "TUTUP",
+    "Menyimpan MP4 terpisah; bukan Motion Photo.", "SELESAI",
+    "SCAN KOMPATIBILITAS PERANGKAT", "Diagnostik Perangkat", "TUTUP",
     "GALERI TIDAK TERSEDIA", "FOTO GAGAL", "FOTO TERSIMPAN", "VIDEO TERSIMPAN",
     "VIDEO GAGAL", "FLASH TIDAK DIDUKUNG", "FLASH GAGAL", "MEREKAM"
 )
@@ -152,13 +159,17 @@ class MainActivity : ComponentActivity() {
 
 private fun Modifier.lumaGlass(
     enabled: Boolean,
-    shape: RoundedCornerShape = RoundedCornerShape(28.dp)
+    shape: RoundedCornerShape = RoundedCornerShape(26.dp)
 ): Modifier = if (enabled) {
-    shadow(12.dp, shape)
-        .background(Brush.linearGradient(listOf(Color.White.copy(.24f), Color.White.copy(.09f))), shape)
-        .border(1.dp, Color.White.copy(.28f), shape)
+    shadow(10.dp, shape)
+        .background(
+            Brush.linearGradient(
+                listOf(Color.White.copy(.22f), Color.White.copy(.075f), Color.White.copy(.12f))
+            ), shape
+        )
+        .border(1.dp, Color.White.copy(.25f), shape)
 } else {
-    background(Color(0xE91B1D22), shape).border(1.dp, Color.White.copy(.12f), shape)
+    background(Color(0xE91B1D22), shape).border(1.dp, Color.White.copy(.13f), shape)
 }
 
 @Composable
@@ -191,6 +202,7 @@ private fun LumaCameraApp() {
     var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
     var recording by remember { mutableStateOf<Recording?>(null) }
     var isRecording by remember { mutableStateOf(false) }
+    var flashMode by remember { mutableStateOf(FlashMode.OFF) }
     var torch by remember { mutableStateOf(false) }
     var settingsOpen by remember { mutableStateOf(false) }
     var toolsOpen by remember { mutableStateOf(false) }
@@ -208,17 +220,40 @@ private fun LumaCameraApp() {
     var grid by remember { mutableStateOf(true) }
     var status by remember { mutableStateOf(t.ready) }
     var diagnosticText by remember { mutableStateOf("") }
+    var lastPhoto by remember { mutableStateOf<Bitmap?>(null) }
+    var lastMediaIsVideo by remember { mutableStateOf(false) }
 
     val previewView = remember {
         PreviewView(context).apply {
+            // COMPATIBLE uses TextureView and is often more reliable on OEM camera implementations.
             implementationMode = PreviewView.ImplementationMode.COMPATIBLE
             scaleType = PreviewView.ScaleType.FILL_CENTER
         }
     }
 
+    fun refreshLatestPhoto() {
+        try {
+            val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+            val projection = arrayOf(MediaStore.Images.Media._ID)
+            context.contentResolver.query(
+                collection, projection, null, null,
+                "${MediaStore.Images.Media.DATE_ADDED} DESC"
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val id = cursor.getLong(0)
+                    val uri = android.content.ContentUris.withAppendedId(collection, id)
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        lastPhoto = BitmapFactory.decodeStream(stream)
+                        lastMediaIsVideo = false
+                    }
+                }
+            }
+        } catch (_: Exception) { }
+    }
+
     fun setTorch(enabled: Boolean) {
         val active = camera ?: return
-        if (!active.cameraInfo.hasFlashUnit()) {
+        if (!active.cameraInfo.hasFlashUnit() || facing != androidx.camera.core.CameraSelector.LENS_FACING_BACK) {
             torch = false
             status = t.noTorch
             return
@@ -233,6 +268,21 @@ private fun LumaCameraApp() {
         }
     }
 
+    fun cyclePhotoFlash() {
+        flashMode = when (flashMode) {
+            FlashMode.OFF -> FlashMode.AUTO
+            FlashMode.AUTO -> FlashMode.ON
+            FlashMode.ON -> FlashMode.OFF
+        }
+        val value = when (flashMode) {
+            FlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
+            FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+            FlashMode.ON -> ImageCapture.FLASH_MODE_ON
+        }
+        capture?.flashMode = value
+        status = "PHOTO FLASH ${flashMode.label}"
+    }
+
     fun focusAt(x: Float, y: Float, lock: Boolean) {
         val active = camera ?: return
         try {
@@ -240,8 +290,10 @@ private fun LumaCameraApp() {
             val action = FocusMeteringAction.Builder(point)
                 .addPoint(point, FocusMeteringAction.FLAG_AF)
                 .addPoint(point, FocusMeteringAction.FLAG_AE)
-                .apply { if (lock) disableAutoCancel() else setAutoCancelDuration(3, TimeUnit.SECONDS) }
-                .build()
+                .apply {
+                    if (lock) disableAutoCancel()
+                    else setAutoCancelDuration(3, TimeUnit.SECONDS)
+                }.build()
             val future = active.cameraControl.startFocusAndMetering(action)
             future.addListener({
                 status = try {
@@ -253,29 +305,36 @@ private fun LumaCameraApp() {
         } catch (_: Exception) { status = "FOCUS UNAVAILABLE" }
     }
 
-    DisposableEffect(previewView) {
-        previewView.setOnTouchListener { _, event ->
-            if (event.action == android.view.MotionEvent.ACTION_UP && !focusLocked) focusAt(event.x, event.y, false)
-            true
-        }
-        onDispose { previewView.setOnTouchListener(null) }
-    }
-
     fun bindCamera() {
         val future = ProcessCameraProvider.getInstance(context)
         future.addListener({
             try {
                 val provider = future.get()
-                val selector = androidx.camera.core.CameraSelector.Builder().requireLensFacing(facing).build()
-                val preview = Preview.Builder().build().also { it.setSurfaceProvider(previewView.surfaceProvider) }
+                val selector = androidx.camera.core.CameraSelector.Builder()
+                    .requireLensFacing(facing).build()
+                val preview = Preview.Builder().build().also {
+                    it.setSurfaceProvider(previewView.surfaceProvider)
+                }
                 val image = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                    .setTargetAspectRatio(if (ratio == "9:16") androidx.camera.core.AspectRatio.RATIO_16_9 else androidx.camera.core.AspectRatio.RATIO_4_3)
-                    .setFlashMode(ImageCapture.FLASH_MODE_OFF)
+                    .setTargetAspectRatio(
+                        if (ratio == "9:16") androidx.camera.core.AspectRatio.RATIO_16_9
+                        else androidx.camera.core.AspectRatio.RATIO_4_3
+                    )
+                    .setFlashMode(
+                        when (flashMode) {
+                            FlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
+                            FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+                            FlashMode.ON -> ImageCapture.FLASH_MODE_ON
+                        }
+                    )
                     .build()
                 val targetQuality = if (quality == "720p") Quality.HD else Quality.FHD
                 val recorder = Recorder.Builder().setQualitySelector(
-                    QualitySelector.from(targetQuality, FallbackStrategy.lowerQualityOrHigherThan(Quality.SD))
+                    QualitySelector.from(
+                        targetQuality,
+                        FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+                    )
                 ).build()
                 val video = VideoCapture.withOutput(recorder)
                 provider.unbindAll()
@@ -293,6 +352,8 @@ private fun LumaCameraApp() {
                 status = t.ready
             } catch (e: Exception) {
                 camera = null
+                capture = null
+                videoCapture = null
                 status = "CAMERA ERROR: ${e.javaClass.simpleName}"
             }
         }, executor)
@@ -300,6 +361,22 @@ private fun LumaCameraApp() {
 
     LaunchedEffect(granted, facing, ratio, quality) {
         if (granted && !isRecording) bindCamera()
+    }
+
+    val cameraZoomState = camera?.cameraInfo?.zoomState?.value
+    val minZoom = cameraZoomState?.minZoomRatio ?: 1f
+    val maxZoom = cameraZoomState?.maxZoomRatio ?: 1f
+    val animatedZoom by animateFloatAsState(
+        targetValue = zoom.coerceIn(minZoom, maxZoom),
+        animationSpec = tween(durationMillis = 115),
+        label = "smooth-camera-zoom"
+    )
+    LaunchedEffect(animatedZoom, camera) {
+        camera?.cameraControl?.setZoomRatio(animatedZoom)
+    }
+
+    LaunchedEffect(granted) {
+        if (granted) refreshLatestPhoto()
     }
 
     fun scanDiagnostics(): String {
@@ -310,10 +387,11 @@ private fun LumaCameraApp() {
             Model: ${Build.MANUFACTURER} ${Build.MODEL}
             CameraX zoom: ${z?.minZoomRatio ?: "-"}x – ${z?.maxZoomRatio ?: "-"}x
             Torch: ${if (camera?.cameraInfo?.hasFlashUnit() == true) "AVAILABLE" else "NOT DETECTED"}
+            Photo flash: ${flashMode.label}
             Video quality: $quality
-            FPS pilihan UI: $fps (belum dipaksa ke sensor; mengikuti konfigurasi perangkat)
-            Ultrawide: tersedia jika logical camera mengekspos zoom di bawah 1.0x
-            Motion Photo: belum didukung sebagai satu file Motion Photo
+            FPS pilihan: $fps (UI selection; sensor range belum dikunci)
+            Front camera: depends on device CameraX/HAL compatibility
+            Motion Photo: companion MP4 only, not a single Motion Photo file
         """.trimIndent()
     }
 
@@ -331,8 +409,14 @@ private fun LumaCameraApp() {
                 put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
                 put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/LumaCamera")
             }
-            val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) ?: error("MediaStore insert failed")
-            context.contentResolver.openOutputStream(uri)?.use { outputBitmap.compress(Bitmap.CompressFormat.JPEG, 95, it) }
+            val uri = context.contentResolver.insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+            ) ?: error("MediaStore insert failed")
+            context.contentResolver.openOutputStream(uri)?.use {
+                outputBitmap.compress(Bitmap.CompressFormat.JPEG, 95, it)
+            }
+            lastPhoto = outputBitmap.copy(Bitmap.Config.ARGB_8888, false)
+            lastMediaIsVideo = false
             source.recycle()
             outputBitmap.recycle()
             temp.delete()
@@ -346,23 +430,34 @@ private fun LumaCameraApp() {
     MaterialTheme(colorScheme = darkColorScheme(primary = LumaGold, background = LumaBlack, surface = Color(0xFF191B20))) {
         when {
             !welcomeDone -> {
-                Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color(0xFF191B20), Color.Black))), contentAlignment = Alignment.Center) {
+                Box(
+                    Modifier.fillMaxSize().background(
+                        Brush.verticalGradient(listOf(Color(0xFF191B20), Color.Black))
+                    ), contentAlignment = Alignment.Center
+                ) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Box(Modifier.size(112.dp).clip(RoundedCornerShape(32.dp)).background(Brush.linearGradient(listOf(Color(0xFFE7CB75), Color(0xFF9D792A)))), contentAlignment = Alignment.Center) {
-                            Text("L", color = LumaDarkText, fontSize = 70.sp, fontWeight = FontWeight.Black)
+                        Box(
+                            Modifier.size(104.dp).clip(RoundedCornerShape(30.dp))
+                                .background(Brush.linearGradient(listOf(Color(0xFFE7CB75), Color(0xFF9D792A)))),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("L", color = LumaDarkText, fontSize = 66.sp, fontWeight = FontWeight.Black)
                         }
-                        Spacer(Modifier.height(26.dp))
-                        Text("LUMA CAMERA", color = LumaWhite, fontSize = 27.sp, fontWeight = FontWeight.Bold, letterSpacing = 4.sp)
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(24.dp))
+                        Text("LUMA CAMERA", color = LumaWhite, fontSize = 25.sp, fontWeight = FontWeight.Bold, letterSpacing = 4.sp)
+                        Spacer(Modifier.height(9.dp))
                         Text(t.tagline, color = LumaWhite.copy(.7f), fontSize = 14.sp)
-                        Spacer(Modifier.height(32.dp))
-                        Button(onClick = {
-                            welcomeDone = true
-                            prefs.edit().putBoolean("welcome_done", true).apply()
-                        }, colors = ButtonDefaults.buttonColors(containerColor = LumaGold), shape = RoundedCornerShape(18.dp), contentPadding = PaddingValues(horizontal = 38.dp, vertical = 14.dp)) {
-                            Text(t.start, color = LumaDarkText, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
-                        }
-                        Spacer(Modifier.height(22.dp))
+                        Spacer(Modifier.height(30.dp))
+                        Button(
+                            onClick = {
+                                welcomeDone = true
+                                prefs.edit().putBoolean("welcome_done", true).apply()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = LumaGold),
+                            shape = RoundedCornerShape(18.dp),
+                            contentPadding = PaddingValues(horizontal = 36.dp, vertical = 13.dp)
+                        ) { Text(t.start, color = LumaDarkText, fontWeight = FontWeight.Bold, letterSpacing = 1.4.sp) }
+                        Spacer(Modifier.height(20.dp))
                         LanguagePicker(language) {
                             language = it
                             prefs.edit().putString("language", it).apply()
@@ -373,9 +468,11 @@ private fun LumaCameraApp() {
             !granted -> {
                 Box(Modifier.fillMaxSize().background(LumaBlack), contentAlignment = Alignment.Center) {
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Text("LUMA CAMERA", color = LumaWhite, fontSize = 25.sp, fontWeight = FontWeight.Bold, letterSpacing = 3.sp)
+                        Text("LUMA CAMERA", color = LumaWhite, fontSize = 24.sp, fontWeight = FontWeight.Bold, letterSpacing = 3.sp)
                         Spacer(Modifier.height(18.dp))
-                        Button(onClick = { permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO)) }) { Text(t.permission) }
+                        Button(onClick = {
+                            permissionLauncher.launch(arrayOf(Manifest.permission.CAMERA, Manifest.permission.RECORD_AUDIO))
+                        }) { Text(t.permission) }
                         Spacer(Modifier.height(12.dp))
                         LanguagePicker(language) {
                             language = it
@@ -387,137 +484,239 @@ private fun LumaCameraApp() {
             else -> {
                 BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black)) {
                     val previewModifier = if (ratio == "9:16") Modifier.fillMaxSize()
-                        else Modifier.fillMaxWidth().aspectRatio(3f / 4f).align(Alignment.Center)
+                    else Modifier.fillMaxWidth().aspectRatio(3f / 4f).align(Alignment.Center)
+
                     AndroidView(
                         factory = { previewView },
-                        modifier = previewModifier.pointerInput(camera) {
-                            detectTransformGestures { _, _, zoomChange, _ ->
-                                val s = camera?.cameraInfo?.zoomState?.value
-                                if (s != null) {
-                                    zoom = (zoom * zoomChange).coerceIn(s.minZoomRatio, s.maxZoomRatio)
-                                    camera?.cameraControl?.setZoomRatio(zoom)
+                        modifier = previewModifier
+                            .pointerInput(camera, minZoom, maxZoom) {
+                                detectTransformGestures { _, _, zoomChange, _ ->
+                                    if (zoomChange != 1f) {
+                                        zoom = (zoom * zoomChange).coerceIn(minZoom, maxZoom)
+                                    }
                                 }
                             }
-                        }
+                            .pointerInput(camera) {
+                                detectTapGestures { point ->
+                                    if (!focusLocked) focusAt(point.x, point.y, false)
+                                }
+                            }
                     )
 
                     if (grid) {
                         Column(Modifier.fillMaxSize()) {
-                            repeat(2) { Box(Modifier.weight(1f).fillMaxWidth().border(.35.dp, Color.White.copy(.35f))) }
+                            repeat(2) {
+                                Box(Modifier.weight(1f).fillMaxWidth().border(.35.dp, Color.White.copy(.30f)))
+                            }
                         }
                         Row(Modifier.fillMaxSize()) {
-                            repeat(2) { Box(Modifier.weight(1f).fillMaxHeight().border(.35.dp, Color.White.copy(.35f))) }
+                            repeat(2) {
+                                Box(Modifier.weight(1f).fillMaxHeight().border(.35.dp, Color.White.copy(.30f)))
+                            }
                         }
                     }
 
-                    Box(Modifier.fillMaxWidth().fillMaxHeight(.38f).align(Alignment.BottomCenter).background(Brush.verticalGradient(listOf(Color.Transparent, Color(0x88000000), Color(0xF0000000)))))
+                    Box(
+                        Modifier.fillMaxWidth().fillMaxHeight(.40f).align(Alignment.BottomCenter)
+                            .background(
+                                Brush.verticalGradient(
+                                    listOf(Color.Transparent, Color(0x99000000), Color(0xF5000000))
+                                )
+                            )
+                    )
 
                     Column(
-                        Modifier.fillMaxSize().padding(start = 10.dp, end = 10.dp, top = 42.dp, bottom = 18.dp),
+                        Modifier.fillMaxSize().padding(start = 12.dp, end = 12.dp, top = 38.dp, bottom = 13.dp),
                         verticalArrangement = Arrangement.SpaceBetween
                     ) {
-                        // TOP LIQUID-GLASS CONTROL BAR
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        // Compact top glass control panel
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
                             Row(
-                                Modifier.weight(1f).lumaGlass(glass, RoundedCornerShape(32.dp)).padding(horizontal = 12.dp, vertical = 10.dp),
+                                Modifier.weight(1f).lumaGlass(glass, RoundedCornerShape(24.dp))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(9.dp)
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                Column(Modifier.width(52.dp)) {
-                                    Text("LUMA", color = LumaWhite, fontSize = 16.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.5.sp)
-                                    Text(if (isRecording) "● ${t.recording}" else "● ${status.uppercase(Locale.US)}", color = if (isRecording) Color.Red else LumaWhite.copy(.78f), fontSize = 7.sp, maxLines = 1)
+                                Column(Modifier.width(43.dp)) {
+                                    Text("LUMA", color = LumaWhite, fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
+                                    Text(
+                                        if (isRecording) "● REC" else "● ${status.uppercase(Locale.US)}",
+                                        color = if (isRecording) Color.Red else LumaWhite.copy(.72f),
+                                        fontSize = 6.sp, maxLines = 1
+                                    )
                                 }
-                                Box(Modifier.width(1.dp).height(30.dp).background(Color.White.copy(.35f)))
-                                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
-                                    Text(if (ratio == "3:4") "3:4⌄" else "9:16⌄", color = LumaWhite, fontSize = 11.sp, fontWeight = FontWeight.Medium,
-                                        modifier = Modifier.clickable(enabled = !isRecording) { ratio = if (ratio == "3:4") "9:16" else "3:4" }.padding(vertical = 2.dp))
-                                }
+                                Box(Modifier.width(1.dp).height(27.dp).background(Color.White.copy(.28f)))
+                                CompactTopOption(
+                                    text = ratio,
+                                    onClick = { if (!isRecording) ratio = if (ratio == "3:4") "9:16" else "3:4" }
+                                )
                                 if (mode == ShootMode.VIDEO) {
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text("${quality}⌄", color = LumaWhite, fontSize = 9.sp, fontWeight = FontWeight.Medium,
-                                            modifier = Modifier.clickable(enabled = !isRecording) { quality = if (quality == "1080p") "720p" else "1080p" }.padding(vertical = 2.dp))
-                                    }
-                                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text("${fps} FPS⌄", color = LumaWhite, fontSize = 8.sp, fontWeight = FontWeight.Medium,
-                                            modifier = Modifier.clickable(enabled = !isRecording) { fps = if (fps == "30") "60" else "30" }.padding(vertical = 2.dp))
-                                    }
+                                    CompactTopOption(quality, onClick = {
+                                        if (!isRecording) quality = if (quality == "1080p") "720p" else "1080p"
+                                    })
+                                    CompactTopOption("$fps FPS", onClick = {
+                                        if (!isRecording) fps = if (fps == "30") "60" else "30"
+                                    })
                                 }
                             }
-                            SmallGlassButton(glass, { setTorch(!torch) }) {
-                                Icon(if (torch) Icons.Default.FlashOn else Icons.Default.FlashOff, null, tint = LumaWhite, modifier = Modifier.size(20.dp))
+                            SmallGlassButton(glass, {
+                                if (mode == ShootMode.VIDEO) {
+                                    setTorch(!torch)
+                                } else if (facing == androidx.camera.core.CameraSelector.LENS_FACING_BACK) {
+                                    cyclePhotoFlash()
+                                } else {
+                                    status = "FRONT CAMERA: SCREEN FLASH NOT CONFIGURED"
+                                }
+                            }, 39.dp) {
+                                Icon(
+                                    when {
+                                        mode == ShootMode.VIDEO && torch -> Icons.Default.FlashOn
+                                        mode == ShootMode.VIDEO -> Icons.Default.FlashOff
+                                        flashMode == FlashMode.ON -> Icons.Default.FlashOn
+                                        flashMode == FlashMode.AUTO -> Icons.Default.FlashAuto
+                                        else -> Icons.Default.FlashOff
+                                    },
+                                    null, tint = if (flashMode != FlashMode.OFF || torch) LumaGold else LumaWhite,
+                                    modifier = Modifier.size(18.dp)
+                                )
                             }
-                            SmallGlassButton(glass, { grid = !grid }) {
-                                Icon(Icons.Default.Grid3x3, null, tint = LumaWhite, modifier = Modifier.size(19.dp))
+                            SmallGlassButton(glass, { grid = !grid }, 39.dp) {
+                                Icon(Icons.Default.Grid3x3, null, tint = LumaWhite, modifier = Modifier.size(17.dp))
                             }
-                            SmallGlassButton(glass, { settingsOpen = true }) {
-                                Icon(Icons.Default.Settings, null, tint = LumaWhite, modifier = Modifier.size(19.dp))
+                            SmallGlassButton(glass, { settingsOpen = true }, 39.dp) {
+                                Icon(Icons.Default.Settings, null, tint = LumaWhite, modifier = Modifier.size(17.dp))
                             }
                         }
 
-                        // BOTTOM CAMERA CONTROLS: ZOOM -> SHUTTER -> MODES
+                        // Compact bottom controls
                         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
-                            val state = camera?.cameraInfo?.zoomState?.value
-                            val minZoom = state?.minZoomRatio ?: 1f
-                            val maxZoom = state?.maxZoomRatio ?: 1f
+                            val zoomOptions = buildList {
+                                if (minZoom < .95f) add(minZoom.coerceAtLeast(.5f))
+                                add(1f)
+                                if (maxZoom >= 2f) add(2f)
+                                if (maxZoom >= 3f) add(3f)
+                                if (maxZoom >= 5f) add(5f)
+                            }.distinct()
+
                             Row(
-                                Modifier.lumaGlass(glass, RoundedCornerShape(40.dp)).padding(horizontal = 9.dp, vertical = 5.dp),
-                                horizontalArrangement = Arrangement.spacedBy(3.dp), verticalAlignment = Alignment.CenterVertically
+                                Modifier.fillMaxWidth(.76f).lumaGlass(glass, RoundedCornerShape(30.dp))
+                                    .padding(horizontal = 11.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                val options = buildList {
-                                    if (minZoom < .95f) add(minZoom.coerceAtLeast(.5f))
-                                    add(1f)
-                                    if (maxZoom >= 2f) add(2f)
-                                    if (maxZoom >= 3f) add(3f)
-                                    if (maxZoom >= 5f) add(5f)
-                                }.distinct()
-                                options.forEach { factor ->
-                                    val selected = abs(zoom - factor) < .08f
-                                    val bg by animateColorAsState(if (selected) Color.White else Color.Transparent, label = "zoom")
-                                    Box(Modifier.clip(CircleShape).background(bg).clickable {
-                                        val z = camera?.cameraInfo?.zoomState?.value
-                                        if (z != null) {
-                                            zoom = factor.coerceIn(z.minZoomRatio, z.maxZoomRatio)
-                                            camera?.cameraControl?.setZoomRatio(zoom)
-                                        }
-                                    }.padding(horizontal = 13.dp, vertical = 9.dp), contentAlignment = Alignment.Center) {
-                                        Text(if (factor < 1f) String.format(Locale.US, "%.1fx", factor) else "${factor.toInt()}x", color = if (selected) LumaDarkText else LumaWhite, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                                Text(
+                                    String.format(Locale.US, "%.1fx", zoom),
+                                    color = LumaGold, fontSize = 11.sp, fontWeight = FontWeight.Bold
+                                )
+                                Slider(
+                                    value = zoom.coerceIn(minZoom, maxZoom),
+                                    onValueChange = { zoom = it },
+                                    valueRange = minZoom..maxZoom,
+                                    modifier = Modifier.weight(1f).height(28.dp),
+                                    enabled = !isRecording && maxZoom > minZoom,
+                                    colors = SliderDefaults.colors(
+                                        thumbColor = Color.White,
+                                        activeTrackColor = LumaGold,
+                                        inactiveTrackColor = Color.White.copy(.25f)
+                                    )
+                                )
+                            }
+
+                            Spacer(Modifier.height(5.dp))
+                            Row(
+                                Modifier.lumaGlass(glass, RoundedCornerShape(30.dp))
+                                    .padding(horizontal = 5.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                zoomOptions.forEach { factor ->
+                                    val selected = abs(zoom - factor) < .09f
+                                    val bg by animateColorAsState(
+                                        if (selected) Color.White else Color.Transparent,
+                                        label = "zoom-preset"
+                                    )
+                                    Box(
+                                        Modifier.clip(CircleShape).background(bg)
+                                            .clickable(enabled = !isRecording) {
+                                                zoom = factor.coerceIn(minZoom, maxZoom)
+                                            }
+                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            if (factor < 1f) String.format(Locale.US, "%.1fx", factor)
+                                            else "${factor.toInt()}x",
+                                            color = if (selected) LumaDarkText else LumaWhite,
+                                            fontSize = 10.sp, fontWeight = FontWeight.Bold
+                                        )
                                     }
                                 }
                             }
 
-                            Spacer(Modifier.height(22.dp))
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceEvenly) {
-                                RoundIcon(glass, 58.dp, {
+                            Spacer(Modifier.height(13.dp))
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceEvenly
+                            ) {
+                                RoundIcon(glass, 49.dp, {
                                     try {
-                                        context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
-                                            setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
-                                        })
+                                        context.startActivity(
+                                            android.content.Intent(android.content.Intent.ACTION_VIEW).apply {
+                                                setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*")
+                                            }
+                                        )
                                     } catch (_: Exception) { status = t.galleryError }
                                 }) {
-                                    Icon(Icons.Default.PhotoLibrary, null, tint = LumaWhite, modifier = Modifier.size(25.dp))
+                                    if (lastPhoto != null) {
+                                        Image(
+                                            bitmap = lastPhoto!!.asImageBitmap(),
+                                            contentDescription = "Last captured photo",
+                                            modifier = Modifier.fillMaxSize().clip(CircleShape)
+                                        )
+                                    } else {
+                                        Box(
+                                            Modifier.fillMaxSize().background(Color.White.copy(.10f), CircleShape),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            Text("▧", color = LumaWhite, fontSize = 23.sp)
+                                        }
+                                    }
                                 }
 
+                                // Plain shutter: no camera glyph
                                 Box(
-                                    Modifier.size(88.dp).clip(CircleShape).background(Color.White.copy(.96f))
-                                        .border(2.dp, Color.White, CircleShape).padding(5.dp)
-                                        .border(2.dp, LumaDarkText.copy(.75f), CircleShape).clip(CircleShape)
-                                        .clickable(enabled = mode == ShootMode.PHOTO || !isRecording) {
+                                    Modifier.size(72.dp).clip(CircleShape)
+                                        .background(if (isRecording) Color(0xFFFF3B30) else Color.White)
+                                        .border(3.dp, Color.White.copy(.92f), CircleShape)
+                                        .padding(if (isRecording) 17.dp else 5.dp)
+                                        .clip(if (isRecording) RoundedCornerShape(7.dp) else CircleShape)
+                                        .background(if (isRecording) Color.White else Color(0xFF20232A))
+                                        .clickable {
                                             if (mode == ShootMode.PHOTO || mode == ShootMode.CINEMATIC) {
-                                                val image = capture ?: return@clickable
+                                                val image = capture ?: run {
+                                                    status = "CAMERA NOT READY"
+                                                    return@clickable
+                                                }
                                                 val temp = File(context.cacheDir, "luma_${stamp()}.jpg")
                                                 val output = ImageCapture.OutputFileOptions.Builder(temp).build()
                                                 image.takePicture(output, executor, object : ImageCapture.OnImageSavedCallback {
                                                     override fun onImageSaved(result: ImageCapture.OutputFileResults) {
                                                         saveFilteredPhoto(temp)
-                                                        if (livePhotoClip) {
-                                                            startCompanionClip(context, videoCapture, executor, audioGranted, { rec ->
-                                                                recording = rec
-                                                                isRecording = true
-                                                            }, {
-                                                                recording = null
-                                                                isRecording = false
-                                                                status = "PHOTO + MP4 CLIP SAVED"
-                                                            })
+                                                        if (livePhotoClip && !isRecording) {
+                                                            startCompanionClip(
+                                                                context, videoCapture, executor, audioGranted,
+                                                                { rec -> recording = rec; isRecording = true },
+                                                                {
+                                                                    recording = null
+                                                                    isRecording = false
+                                                                    status = "PHOTO + MP4 CLIP SAVED"
+                                                                }
+                                                            )
                                                         }
                                                     }
                                                     override fun onError(exception: ImageCaptureException) {
@@ -526,156 +725,263 @@ private fun LumaCameraApp() {
                                                     }
                                                 })
                                             } else if (isRecording) {
+                                                // Keep the shutter enabled while recording so this branch can stop it.
                                                 recording?.stop()
-                                                setTorch(false)
                                             } else {
-                                                startVideo(context, videoCapture, executor, audioGranted, { rec ->
-                                                    recording = rec
-                                                    isRecording = true
-                                                }, { result ->
-                                                    recording = null
-                                                    isRecording = false
-                                                    setTorch(false)
-                                                    status = result
-                                                })
+                                                startVideo(
+                                                    context, videoCapture, executor, audioGranted,
+                                                    { rec -> recording = rec; isRecording = true },
+                                                    { result ->
+                                                        recording = null
+                                                        isRecording = false
+                                                        if (torch) setTorch(false)
+                                                        status = result
+                                                    }
+                                                )
                                             }
-                                        }, contentAlignment = Alignment.Center
-                                ) {
-                                    if (mode == ShootMode.PHOTO || mode == ShootMode.CINEMATIC) {
-                                        Icon(Icons.Default.CameraAlt, null, tint = LumaDarkText, modifier = Modifier.size(34.dp))
-                                    } else {
-                                        Box(Modifier.size(25.dp).clip(if (isRecording) RoundedCornerShape(5.dp) else CircleShape).background(Color.Red))
-                                    }
-                                }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) { }
 
-                                RoundIcon(glass, 58.dp, {
-                                    if (!isRecording) facing = if (facing == androidx.camera.core.CameraSelector.LENS_FACING_BACK) androidx.camera.core.CameraSelector.LENS_FACING_FRONT else androidx.camera.core.CameraSelector.LENS_FACING_BACK
+                                RoundIcon(glass, 49.dp, {
+                                    if (!isRecording) {
+                                        setTorch(false)
+                                        facing = if (facing == androidx.camera.core.CameraSelector.LENS_FACING_BACK)
+                                            androidx.camera.core.CameraSelector.LENS_FACING_FRONT
+                                        else androidx.camera.core.CameraSelector.LENS_FACING_BACK
+                                    }
                                 }) {
-                                    Icon(Icons.Default.Cameraswitch, null, tint = LumaWhite, modifier = Modifier.size(27.dp))
+                                    Icon(Icons.Default.Cameraswitch, null, tint = LumaWhite, modifier = Modifier.size(23.dp))
                                 }
                             }
 
-                            Spacer(Modifier.height(17.dp))
+                            Spacer(Modifier.height(12.dp))
                             Row(
-                                Modifier.fillMaxWidth(.88f).lumaGlass(glass, RoundedCornerShape(40.dp)).padding(5.dp),
-                                horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically
+                                Modifier.fillMaxWidth(.82f).lumaGlass(glass, RoundedCornerShape(32.dp))
+                                    .padding(4.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
                                 listOf(ShootMode.CINEMATIC, ShootMode.PHOTO, ShootMode.VIDEO).forEach { item ->
                                     val selected = mode == item
-                                    val bg by animateColorAsState(if (selected) Color.White.copy(.10f) else Color.Transparent, label = "mode")
-                                    Column(Modifier.weight(1f).clip(CircleShape).background(bg).clickable(enabled = !isRecording) { mode = item }.padding(vertical = 8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-                                        Text(item.title, color = if (selected) LumaGold else LumaWhite, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-                                        if (selected) Box(Modifier.padding(top = 3.dp).size(5.dp).clip(CircleShape).background(LumaGold))
+                                    val bg by animateColorAsState(
+                                        if (selected) Color.White.copy(.12f) else Color.Transparent,
+                                        label = "mode-tab"
+                                    )
+                                    Column(
+                                        Modifier.weight(1f).clip(CircleShape).background(bg)
+                                            .clickable(enabled = !isRecording) { mode = item }
+                                            .padding(vertical = 7.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Text(
+                                            item.title,
+                                            color = if (selected) LumaGold else LumaWhite.copy(.82f),
+                                            fontSize = 9.sp, fontWeight = FontWeight.Bold
+                                        )
+                                        if (selected) {
+                                            Box(Modifier.padding(top = 2.dp).size(4.dp).clip(CircleShape).background(LumaGold))
+                                        }
                                     }
                                 }
                             }
 
-                            Spacer(Modifier.height(8.dp))
-                            Row(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                                TextButton(onClick = { toolsOpen = !toolsOpen }) {
-                                    Icon(Icons.Default.Tune, null, tint = LumaWhite, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.height(4.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                TextButton(
+                                    onClick = { toolsOpen = !toolsOpen },
+                                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp)
+                                ) {
+                                    Icon(Icons.Default.Tune, null, tint = LumaWhite, modifier = Modifier.size(13.dp))
                                     Spacer(Modifier.width(3.dp))
                                     Text(t.tools, color = LumaWhite, fontSize = 9.sp)
                                 }
-                                TextButton(onClick = { filtersOpen = !filtersOpen }) {
+                                TextButton(
+                                    onClick = { filtersOpen = !filtersOpen },
+                                    contentPadding = PaddingValues(horizontal = 7.dp, vertical = 2.dp)
+                                ) {
                                     Text("${t.filters} · ${filter.title.uppercase(Locale.US)}", color = LumaWhite, fontSize = 9.sp)
                                 }
                             }
 
                             if (toolsOpen) {
-                                Column(Modifier.fillMaxWidth().lumaGlass(glass, RoundedCornerShape(18.dp)).padding(10.dp)) {
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text(t.liveClip, color = LumaWhite, fontSize = 10.sp)
-                                        Switch(checked = livePhotoClip, onCheckedChange = { livePhotoClip = it }, enabled = !isRecording)
+                                Column(
+                                    Modifier.fillMaxWidth().lumaGlass(glass, RoundedCornerShape(17.dp))
+                                        .padding(horizontal = 11.dp, vertical = 7.dp)
+                                ) {
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(t.liveClip, color = LumaWhite, fontSize = 9.sp)
+                                        Switch(
+                                            checked = livePhotoClip,
+                                            onCheckedChange = { livePhotoClip = it },
+                                            enabled = !isRecording,
+                                            modifier = Modifier.height(28.dp)
+                                        )
                                     }
-                                    Text(t.liveDesc, color = LumaWhite.copy(.65f), fontSize = 9.sp)
-                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                                        Text(t.focus, color = LumaWhite, fontSize = 10.sp)
-                                        Switch(checked = focusLocked, onCheckedChange = { lock ->
-                                            val p = lastFocusPoint
-                                            if (lock && p != null) focusAt(p.first, p.second, true)
-                                            else {
-                                                focusLocked = false
-                                                camera?.cameraControl?.cancelFocusAndMetering()
-                                            }
-                                        })
+                                    Text(t.liveDesc, color = LumaWhite.copy(.62f), fontSize = 8.sp)
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(t.focus, color = LumaWhite, fontSize = 9.sp)
+                                        Switch(
+                                            checked = focusLocked,
+                                            onCheckedChange = { lock ->
+                                                val p = lastFocusPoint
+                                                if (lock && p != null) focusAt(p.first, p.second, true)
+                                                else {
+                                                    focusLocked = false
+                                                    camera?.cameraControl?.cancelFocusAndMetering()
+                                                }
+                                            },
+                                            modifier = Modifier.height(28.dp)
+                                        )
                                     }
                                     val range = camera?.cameraInfo?.exposureState?.exposureCompensationRange
                                     val low = (range?.lower ?: -4).toFloat()
                                     val high = (range?.upper ?: 4).toFloat()
-                                    Text("${t.exposure}: $exposure", color = LumaWhite, fontSize = 10.sp)
-                                    Slider(value = exposure.toFloat().coerceIn(low, high), onValueChange = {
-                                        exposure = it.toInt()
-                                        camera?.cameraControl?.setExposureCompensationIndex(exposure)
-                                    }, valueRange = low..high, enabled = !isRecording && low < high)
+                                    Text("${t.exposure}: $exposure", color = LumaWhite, fontSize = 9.sp)
+                                    Slider(
+                                        value = exposure.toFloat().coerceIn(low, high),
+                                        onValueChange = {
+                                            exposure = it.toInt()
+                                            camera?.cameraControl?.setExposureCompensationIndex(exposure)
+                                        },
+                                        valueRange = low..high,
+                                        enabled = !isRecording && low < high
+                                    )
                                 }
                             }
                             if (filtersOpen) {
-                                Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
                                     PhotoFilter.values().forEach { item ->
-                                        FilterChip(selected = filter == item, onClick = { filter = item }, label = { Text(item.title, fontSize = 10.sp) })
+                                        FilterChip(
+                                            selected = filter == item,
+                                            onClick = { filter = item },
+                                            label = { Text(item.title, fontSize = 9.sp) }
+                                        )
                                     }
                                 }
                             }
-                            Spacer(Modifier.height(10.dp))
-                            Text("LUMA CAMERA · OKTAA · v0.9", color = LumaWhite.copy(.65f), fontSize = 8.sp, letterSpacing = 1.5.sp)
+                            Text(
+                                "LUMA CAMERA · OKTAA · v1.1",
+                                color = LumaWhite.copy(.55f), fontSize = 7.sp, letterSpacing = 1.3.sp
+                            )
                         }
                     }
 
                     if (settingsOpen) {
-                        AlertDialog(onDismissRequest = { settingsOpen = false }, title = { Text(t.settings) }, text = {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                                Text(t.language, color = LumaGold, fontWeight = FontWeight.Bold)
-                                LanguagePicker(language) {
-                                    language = it
-                                    prefs.edit().putString("language", it).apply()
-                                }
-                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    Column {
-                                        Text(t.glass)
-                                        Text(t.glassDesc, fontSize = 10.sp, color = Color.Gray)
+                        AlertDialog(
+                            onDismissRequest = { settingsOpen = false },
+                            title = { Text(t.settings) },
+                            text = {
+                                Column(verticalArrangement = Arrangement.spacedBy(9.dp)) {
+                                    Text(t.language, color = LumaGold, fontWeight = FontWeight.Bold)
+                                    LanguagePicker(language) {
+                                        language = it
+                                        prefs.edit().putString("language", it).apply()
                                     }
-                                    Switch(checked = glass, onCheckedChange = {
-                                        glass = it
-                                        prefs.edit().putBoolean("glass", it).apply()
-                                    })
-                                }
-                                Text(t.ratio, color = LumaGold, fontWeight = FontWeight.Bold)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    listOf("3:4", "9:16").forEach {
-                                        FilterChip(selected = ratio == it, onClick = { ratio = it }, label = { Text(it) }, enabled = !isRecording)
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column {
+                                            Text(t.glass)
+                                            Text(t.glassDesc, fontSize = 10.sp, color = Color.Gray)
+                                        }
+                                        Switch(
+                                            checked = glass,
+                                            onCheckedChange = {
+                                                glass = it
+                                                prefs.edit().putBoolean("glass", it).apply()
+                                            }
+                                        )
                                     }
-                                }
-                                Text(t.quality, color = LumaGold, fontWeight = FontWeight.Bold)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    listOf("720p", "1080p").forEach {
-                                        FilterChip(selected = quality == it, onClick = { quality = it }, label = { Text(it) }, enabled = !isRecording)
+                                    Text(t.ratio, color = LumaGold, fontWeight = FontWeight.Bold)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                        listOf("3:4", "9:16").forEach {
+                                            FilterChip(
+                                                selected = ratio == it,
+                                                onClick = { ratio = it },
+                                                label = { Text(it) },
+                                                enabled = !isRecording
+                                            )
+                                        }
                                     }
-                                }
-                                Text(t.fps, color = LumaGold, fontWeight = FontWeight.Bold)
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    listOf("30", "60").forEach {
-                                        FilterChip(selected = fps == it, onClick = { fps = it }, label = { Text("${it} FPS") }, enabled = !isRecording)
+                                    Text(t.quality, color = LumaGold, fontWeight = FontWeight.Bold)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                        listOf("720p", "1080p").forEach {
+                                            FilterChip(
+                                                selected = quality == it,
+                                                onClick = { quality = it },
+                                                label = { Text(it) },
+                                                enabled = !isRecording
+                                            )
+                                        }
                                     }
+                                    Text(t.fps, color = LumaGold, fontWeight = FontWeight.Bold)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                        listOf("30", "60").forEach {
+                                            FilterChip(
+                                                selected = fps == it,
+                                                onClick = { fps = it },
+                                                label = { Text("$it FPS") },
+                                                enabled = !isRecording
+                                            )
+                                        }
+                                    }
+                                    Text("Photo flash: ${flashMode.label}", color = LumaGold, fontWeight = FontWeight.Bold)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                        FlashMode.values().forEach { item ->
+                                            FilterChip(
+                                                selected = flashMode == item,
+                                                onClick = {
+                                                    flashMode = item
+                                                    capture?.flashMode = when (item) {
+                                                        FlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
+                                                        FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+                                                        FlashMode.ON -> ImageCapture.FLASH_MODE_ON
+                                                    }
+                                                },
+                                                label = { Text(item.label) }
+                                            )
+                                        }
+                                    }
+                                    OutlinedButton(onClick = {
+                                        diagnosticText = scanDiagnostics()
+                                        diagnosticsOpen = true
+                                    }) { Text(t.scan) }
+                                    Text("Luma Camera v1.1", fontWeight = FontWeight.Bold)
+                                    Text("Developer: Oktaa", fontSize = 12.sp)
                                 }
-                                OutlinedButton(onClick = {
-                                    diagnosticText = scanDiagnostics()
-                                    diagnosticsOpen = true
-                                }) { Text(t.scan) }
-                                Text("Luma Camera v0.9", fontWeight = FontWeight.Bold)
-                                Text("Developer: Oktaa", fontSize = 12.sp)
+                            },
+                            confirmButton = {
+                                TextButton(onClick = { settingsOpen = false }) { Text(t.done) }
                             }
-                        }, confirmButton = {
-                            TextButton(onClick = { settingsOpen = false }) { Text(t.done) }
-                        })
+                        )
                     }
 
                     if (diagnosticsOpen) {
-                        AlertDialog(onDismissRequest = { diagnosticsOpen = false }, title = { Text(t.diagnostics) }, text = {
-                            Text(diagnosticText, style = MaterialTheme.typography.bodySmall)
-                        }, confirmButton = {
-                            TextButton(onClick = { diagnosticsOpen = false }) { Text(t.close) }
-                        })
+                        AlertDialog(
+                            onDismissRequest = { diagnosticsOpen = false },
+                            title = { Text(t.diagnostics) },
+                            text = { Text(diagnosticText, style = MaterialTheme.typography.bodySmall) },
+                            confirmButton = {
+                                TextButton(onClick = { diagnosticsOpen = false }) { Text(t.close) }
+                            }
+                        )
                     }
                 }
             }
@@ -684,8 +990,20 @@ private fun LumaCameraApp() {
 }
 
 @Composable
+private fun CompactTopOption(text: String, onClick: () -> Unit) {
+    Text(
+        "$text⌄",
+        color = LumaWhite,
+        fontSize = 9.sp,
+        fontWeight = FontWeight.Medium,
+        maxLines = 1,
+        modifier = Modifier.clickable { onClick() }.padding(vertical = 3.dp, horizontal = 1.dp)
+    )
+}
+
+@Composable
 private fun LanguagePicker(language: String, onChange: (String) -> Unit) {
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
         FilterChip(selected = language == "id", onClick = { onChange("id") }, label = { Text("🇮🇩 Indonesia") })
         FilterChip(selected = language == "en", onClick = { onChange("en") }, label = { Text("🇬🇧 English") })
     }
@@ -705,13 +1023,21 @@ private fun startVideo(
         put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
         put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/LumaCamera")
     }
-    val output = MediaStoreOutputOptions.Builder(context.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI).setContentValues(values).build()
-    var pending = video.output.prepareRecording(context, output)
-    if (audio) pending = pending.withAudioEnabled()
-    val rec = pending.start(executor) { event ->
-        if (event is VideoRecordEvent.Finalize) onFinish(if (event.hasError()) "VIDEO FAILED (${event.error})" else "VIDEO SAVED")
+    val output = MediaStoreOutputOptions.Builder(
+        context.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+    ).setContentValues(values).build()
+    try {
+        var pending = video.output.prepareRecording(context, output)
+        if (audio) pending = pending.withAudioEnabled()
+        val rec = pending.start(executor) { event ->
+            if (event is VideoRecordEvent.Finalize) {
+                onFinish(if (event.hasError()) "VIDEO FAILED (${event.error})" else "VIDEO SAVED")
+            }
+        }
+        onStart(rec)
+    } catch (e: Exception) {
+        onFinish("VIDEO FAILED: ${e.javaClass.simpleName}")
     }
-    onStart(rec)
 }
 
 private fun startCompanionClip(
@@ -728,20 +1054,46 @@ private fun startCompanionClip(
         put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
         put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/LumaCamera/Clips")
     }
-    val output = MediaStoreOutputOptions.Builder(context.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI).setContentValues(values).build()
-    var pending = video.output.prepareRecording(context, output)
-    if (audio) pending = pending.withAudioEnabled()
-    val rec = pending.start(executor) { event -> if (event is VideoRecordEvent.Finalize) onFinish() }
-    onStart(rec)
-    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ rec.stop() }, 2500L)
+    val output = MediaStoreOutputOptions.Builder(
+        context.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+    ).setContentValues(values).build()
+    try {
+        var pending = video.output.prepareRecording(context, output)
+        if (audio) pending = pending.withAudioEnabled()
+        val rec = pending.start(executor) { event ->
+            if (event is VideoRecordEvent.Finalize) onFinish()
+        }
+        onStart(rec)
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({ rec.stop() }, 2500L)
+    } catch (_: Exception) {
+        onFinish()
+    }
 }
 
 @Composable
-private fun SmallGlassButton(glass: Boolean, onClick: () -> Unit, content: @Composable () -> Unit) {
-    Box(Modifier.size(36.dp).lumaGlass(glass, RoundedCornerShape(50)).clickable { onClick() }, contentAlignment = Alignment.Center) { content() }
+private fun SmallGlassButton(
+    glass: Boolean,
+    onClick: () -> Unit,
+    size: Dp = 39.dp,
+    content: @Composable () -> Unit
+) {
+    Box(
+        Modifier.size(size).lumaGlass(glass, RoundedCornerShape(50)).clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) { content() }
 }
 
 @Composable
-private fun RoundIcon(glass: Boolean, size: Dp, onClick: () -> Unit, content: @Composable () -> Unit) {
-    Box(Modifier.size(size).lumaGlass(glass, RoundedCornerShape(50)).clickable { onClick() }, contentAlignment = Alignment.Center) { content() }
+private fun RoundIcon(
+    glass: Boolean,
+    size: Dp,
+    onClick: () -> Unit,
+    content: @Composable () -> Unit
+) {
+    Box(
+        Modifier.size(size).clip(CircleShape)
+            .lumaGlass(glass, RoundedCornerShape(50))
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) { content() }
 }
