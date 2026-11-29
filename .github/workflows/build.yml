@@ -1,11 +1,12 @@
 
+
 name: Build Luma Camera APK
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - 'LumaCamera-Android-Starter.zip'
+      - 'LumaCamera-UI-v0.2.zip'
       - '.github/workflows/build.yml'
 
 jobs:
@@ -27,9 +28,18 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Extract project
+      - name: Extract UI v0.2
         run: |
-          unzip -q LumaCamera-Android-Starter.zip -d /tmp/luma
+          unzip -q LumaCamera-UI-v0.2.zip -d /tmp/luma
+
+      - name: Show project source for debugging
+        run: |
+          echo "=== PROJECT FILES ==="
+          find /tmp/luma -type f
+          echo "=== MAIN ACTIVITY ==="
+          find /tmp/luma -name MainActivity.kt -exec sed -n '1,320p' {} \;
+          echo "=== ANDROID MANIFEST ==="
+          find /tmp/luma -name AndroidManifest.xml -exec cat {} \;
 
       - name: Build APK
         working-directory: /tmp/luma/LumaCamera
