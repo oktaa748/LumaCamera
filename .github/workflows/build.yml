@@ -1,0 +1,42 @@
+
+name: Build Luma Camera APK
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'LumaCamera-Android-Starter.zip'
+      - '.github/workflows/build.yml'
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Extract project
+        run: |
+          unzip -q LumaCamera-Android-Starter.zip -d /tmp/luma
+
+      - name: Build APK
+        working-directory: /tmp/luma/LumaCamera
+        run: gradle assembleDebug
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LumaCamera-debug
+          path: /tmp/luma/LumaCamera/app/build/outputs/apk/debug/app-debug.apk
