@@ -228,8 +228,9 @@ private fun LumaCameraApp() {
     var lastFocusPoint by remember { mutableStateOf<Pair<Float, Float>?>(null) }
     var zoom by remember { mutableFloatStateOf(1f) }
     var exposure by remember { mutableIntStateOf(0) }
-    var ratio by remember { mutableStateOf("4:3") }
+    var ratio by remember { mutableStateOf("3:4") }
     var quality by remember { mutableStateOf("1080p") }
+    var selectedFps by remember { mutableStateOf("30") }
     var filter by remember { mutableStateOf(PhotoFilter.ORIGINAL) }
     var grid by remember { mutableStateOf(true) }
     var status by remember { mutableStateOf("READY") }
@@ -300,7 +301,7 @@ private fun LumaCameraApp() {
                 val image = ImageCapture.Builder()
                     .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
                     .setTargetAspectRatio(
-                        if (ratio == "16:9") AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
+                        if (ratio == "9:16") AspectRatio.RATIO_16_9 else AspectRatio.RATIO_4_3
                     )
                     .setFlashMode(ImageCapture.FLASH_MODE_OFF)
                     .build()
@@ -446,7 +447,11 @@ private fun LumaCameraApp() {
             Box(Modifier.fillMaxSize().background(Color.Black)) {
                 AndroidView(
                     factory = { previewView },
-                    modifier = Modifier.fillMaxSize().pointerInput(camera) {
+                    modifier = (if (ratio == "3:4") {
+                        Modifier.fillMaxWidth().aspectRatio(3f / 4f).align(Alignment.Center)
+                    } else {
+                        Modifier.fillMaxSize()
+                    }).pointerInput(camera) {
                         detectTransformGestures { _, _, zoomChange, _ ->
                             val state = camera?.cameraInfo?.zoomState?.value
                             if (state != null) {
@@ -510,25 +515,9 @@ private fun LumaCameraApp() {
                                 fontSize = 9.sp
                             )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                            SmallGlassButton(glass, { setTorch(!torch) }) {
-                                Icon(
-                                    if (torch) Icons.Default.FlashOn else Icons.Default.FlashOff,
-                                    null, tint = LumaWhite, modifier = Modifier.size(19.dp)
-                                )
-                            }
-                            SmallGlassButton(glass, { grid = !grid }) {
-                                Icon(
-                                    Icons.Default.Grid3x3, null, tint = LumaWhite,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
-                            SmallGlassButton(glass, { settingsOpen = true }) {
-                                Icon(
-                                    Icons.Default.Settings, null, tint = LumaWhite,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
+                        SmallGlassButton(glass, { toolsOpen = !toolsOpen }) {
+                            Icon(Icons.Default.Tune, null, tint = LumaWhite,
+                                modifier = Modifier.size(19.dp))
                         }
                     }
 
@@ -619,90 +608,104 @@ private fun LumaCameraApp() {
                         }
 
                         Spacer(Modifier.height(12.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                            TextButton(onClick = { toolsOpen = !toolsOpen }) {
-                                Icon(
-                                    Icons.Default.Tune, null, tint = LumaWhite,
-                                    modifier = Modifier.size(16.dp)
-                                )
-                                Spacer(Modifier.width(4.dp))
-                                Text("TOOLS", color = LumaWhite, fontSize = 10.sp)
-                            }
-                            TextButton(onClick = { filtersOpen = !filtersOpen }) {
-                                Text(
-                                    "FILTER · ${filter.title.uppercase(Locale.US)}",
-                                    color = LumaWhite, fontSize = 10.sp
-                                )
+                        if (mode == ShootMode.VIDEO) {
+                            Row(
+                                Modifier.fillMaxWidth().lumaGlass(glass, RoundedCornerShape(22.dp)).padding(10.dp),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("RESOLUTION", color = LumaWhite.copy(.65f), fontSize = 8.sp)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        listOf("720p", "1080p").forEach { q ->
+                                            Text(q, modifier = Modifier.clip(CircleShape)
+                                                .background(if (quality == q) Color.White else Color.Transparent)
+                                                .clickable(enabled = !isRecording) { quality = q }
+                                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                                                color = if (quality == q) LumaDarkText else LumaWhite,
+                                                fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
+                                Box(Modifier.width(1.dp).height(28.dp).background(Color.White.copy(.25f)))
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text("FRAME RATE", color = LumaWhite.copy(.65f), fontSize = 8.sp)
+                                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                        listOf("30", "60").forEach { fps ->
+                                            Text("${fps}fps", modifier = Modifier.clip(CircleShape)
+                                                .background(if (selectedFps == fps) Color.White else Color.Transparent)
+                                                .clickable(enabled = !isRecording) {
+                                                    selectedFps = fps
+                                                    status = "FPS $fps SELECTED · DEVICE SUPPORT MAY VARY"
+                                                }
+                                                .padding(horizontal = 9.dp, vertical = 6.dp),
+                                                color = if (selectedFps == fps) LumaDarkText else LumaWhite,
+                                                fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                        }
+                                    }
+                                }
                             }
                         }
 
                         if (toolsOpen) {
                             Column(
-                                Modifier.fillMaxWidth()
-                                    .lumaGlass(glass, RoundedCornerShape(18.dp)).padding(10.dp)
+                                Modifier.fillMaxWidth().lumaGlass(glass, RoundedCornerShape(26.dp)).padding(14.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
                             ) {
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text("LIVE CLIP (EKSPERIMENTAL)", color = LumaWhite, fontSize = 10.sp)
-                                    Switch(
-                                        checked = livePhotoClip,
-                                        onCheckedChange = { livePhotoClip = it },
-                                        enabled = !isRecording
-                                    )
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically) {
+                                    Text(if (mode == ShootMode.VIDEO) "VIDEO CONTROLS" else "PHOTO CONTROLS",
+                                        color = LumaWhite, fontSize = 11.sp, fontWeight = FontWeight.Bold,
+                                        letterSpacing = 1.sp)
+                                    Text("✕", color = LumaWhite, modifier = Modifier.clickable { toolsOpen = false })
                                 }
-                                Text(
-                                    "Menyimpan foto dan klip MP4 terpisah; belum menjadi Motion Photo Gallery.",
-                                    color = LumaWhite.copy(.65f), fontSize = 9.sp
-                                )
-                                Row(
-                                    Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Text(
-                                        if (focusLocked) "FOCUS LOCKED" else "FOCUS AUTO",
-                                        color = LumaWhite, fontSize = 10.sp
-                                    )
-                                    Switch(
-                                        checked = focusLocked,
-                                        onCheckedChange = { lock ->
-                                            val p = lastFocusPoint
-                                            if (lock && p != null) focusAt(p.first, p.second, true)
-                                            else {
-                                                focusLocked = false
-                                                camera?.cameraControl?.cancelFocusAndMetering()
+                                if (mode != ShootMode.VIDEO) {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                        GlassControlTile("⚡", "FLASH", torch) {
+                                            if (mode == ShootMode.PHOTO) {
+                                                torch = false
+                                                capture?.flashMode = if (capture?.flashMode == ImageCapture.FLASH_MODE_ON)
+                                                    ImageCapture.FLASH_MODE_OFF else ImageCapture.FLASH_MODE_ON
+                                                status = if (capture?.flashMode == ImageCapture.FLASH_MODE_ON) "PHOTO FLASH ON" else "READY"
+                                            } else setTorch(!torch)
+                                        }
+                                        GlassControlTile("◉", "LIVE", livePhotoClip) { livePhotoClip = !livePhotoClip }
+                                        GlassControlTile("◷", "TIMER", false) { status = "TIMER COMING SOON" }
+                                    }
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                        GlassControlTile("±", "EXPOSURE", false) { status = "EXPOSURE BELOW" }
+                                        GlassControlTile("▱", "STYLES", false) { status = "PHOTO STYLE" }
+                                        GlassControlTile("◌", "FILTER", filtersOpen) { filtersOpen = !filtersOpen }
+                                    }
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                        GlassControlTile("▣", "ASPECT", false) { settingsOpen = true }
+                                        GlassControlTile("#", "GRID", grid) { grid = !grid }
+                                        GlassControlTile("⚙", "SETTINGS", false) { settingsOpen = true }
+                                    }
+                                    if (filtersOpen) {
+                                        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            PhotoFilter.values().forEach { item ->
+                                                FilterChip(selected = filter == item, onClick = { filter = item },
+                                                    label = { Text(item.title, fontSize = 10.sp) })
                                             }
                                         }
-                                    )
-                                }
-                                val range = camera?.cameraInfo?.exposureState?.exposureCompensationRange
-                                val low = (range?.lower ?: -4).toFloat()
-                                val high = (range?.upper ?: 4).toFloat()
-                                Text("EXPOSURE: $exposure", color = LumaWhite, fontSize = 10.sp)
-                                Slider(
-                                    value = exposure.toFloat().coerceIn(low, high),
-                                    onValueChange = {
-                                        exposure = it.toInt()
-                                        camera?.cameraControl?.setExposureCompensationIndex(exposure)
-                                    },
-                                    valueRange = low..high,
-                                    enabled = !isRecording && low < high
-                                )
-                            }
-                        }
-
-                        if (filtersOpen) {
-                            Row(
-                                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                            ) {
-                                PhotoFilter.values().forEach { item ->
-                                    FilterChip(
-                                        selected = filter == item,
-                                        onClick = { filter = item },
-                                        label = { Text(item.title, fontSize = 10.sp) }
-                                    )
+                                    }
+                                    val range = camera?.cameraInfo?.exposureState?.exposureCompensationRange
+                                    val low = (range?.lower ?: -4).toFloat()
+                                    val high = (range?.upper ?: 4).toFloat()
+                                    Text("EXPOSURE  $exposure", color = LumaWhite, fontSize = 9.sp)
+                                    Slider(value = exposure.toFloat().coerceIn(low, high),
+                                        onValueChange = {
+                                            exposure = it.toInt()
+                                            camera?.cameraControl?.setExposureCompensationIndex(exposure)
+                                        }, valueRange = low..high, enabled = !isRecording && low < high)
+                                } else {
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                        GlassControlTile("⚡", "TORCH", torch) { setTorch(!torch) }
+                                        GlassControlTile("#", "GRID", grid) { grid = !grid }
+                                        GlassControlTile("⚙", "SETTINGS", false) { settingsOpen = true }
+                                    }
                                 }
                             }
                         }
@@ -826,7 +829,7 @@ private fun LumaCameraApp() {
                         }
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "LUMA CAMERA · OKTAA · v0.7",
+                            "LUMA CAMERA · OKTAA · v0.8",
                             color = LumaWhite.copy(.65f), fontSize = 8.sp,
                             letterSpacing = 1.5.sp
                         )
@@ -858,7 +861,7 @@ private fun LumaCameraApp() {
                                 }
                                 Text("PHOTO RATIO", color = LumaGold, fontWeight = FontWeight.Bold)
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    listOf("4:3", "16:9").forEach {
+                                    listOf("3:4", "9:16").forEach {
                                         FilterChip(
                                             selected = ratio == it,
                                             onClick = { ratio = it },
@@ -882,7 +885,7 @@ private fun LumaCameraApp() {
                                     diagnosticText = scanDiagnostics()
                                     diagnosticsOpen = true
                                 }) { Text("SCAN KOMPATIBILITAS PERANGKAT") }
-                                Text("Luma Camera v0.7", fontWeight = FontWeight.Bold)
+                                Text("Luma Camera v0.8", fontWeight = FontWeight.Bold)
                                 Text("Developer: Oktaa", fontSize = 12.sp)
                             }
                         },
