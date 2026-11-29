@@ -37,7 +37,7 @@ jobs:
           echo "=== PROJECT FILES ==="
           find /tmp/luma -type f
           echo "=== MAIN ACTIVITY ==="
-          find /tmp/luma -name MainActivity.kt -exec sed -n '1,320p' {} \;
+          find /tmp/luma -name MainActivity.kt -exec sed -n '1,1000p' {} \;
           echo "=== ANDROID MANIFEST ==="
           find /tmp/luma -name AndroidManifest.xml -exec cat {} \;
 
