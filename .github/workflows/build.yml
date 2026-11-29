@@ -7,8 +7,10 @@ on:
   push:
     paths:
       - 'LumaCamera-UI-v0.2.zip'
-      - '.github/workflows/build.yml'
       - 'MainActivity.kt'
+      - 'app-build.gradle.kts'
+      - '.github/workflows/build.yml'
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -31,17 +33,27 @@ jobs:
       - name: Extract UI v0.2
         run: |
           unzip -q LumaCamera-UI-v0.2.zip -d /tmp/luma
+
+      - name: Apply updated app Gradle when present
+        run: |
+          if [ -f app-build.gradle.kts ]; then
+            cp app-build.gradle.kts /tmp/luma/LumaCamera/app/build.gradle.kts
+          fi
+
       - name: Use updated MainActivity when present
         run: |
           if [ -f MainActivity.kt ]; then
             cp MainActivity.kt /tmp/luma/LumaCamera/app/src/main/java/com/luma/camera/MainActivity.kt
           fi
+
       - name: Show project source for debugging
         run: |
           echo "=== PROJECT FILES ==="
           find /tmp/luma -type f
+          echo "=== APP GRADLE ==="
+          cat /tmp/luma/LumaCamera/app/build.gradle.kts
           echo "=== MAIN ACTIVITY ==="
-          find /tmp/luma -name MainActivity.kt -exec sed -n '1,1000p' {} \;
+          sed -n '1,1000p' /tmp/luma/LumaCamera/app/src/main/java/com/luma/camera/MainActivity.kt
           echo "=== ANDROID MANIFEST ==="
           find /tmp/luma -name AndroidManifest.xml -exec cat {} \;
 
