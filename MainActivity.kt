@@ -41,6 +41,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -78,6 +79,7 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.TimeUnit
+import org.json.JSONObject
 import kotlin.math.abs
 
 private val LumaBlack = Color(0xFF08090B)
@@ -145,6 +147,127 @@ private fun strings(en: Boolean) = if (en) LumaStrings(
     "VIDEO GAGAL", "FLASH TIDAK DIDUKUNG", "FLASH GAGAL", "MEREKAM"
 )
 
+
+private data class LumaConfig(
+    val name: String = "LUMA Natural",
+    val hdrEnabled: Boolean = true,
+    val hdrStrength: Float = 0.5f,
+    val noiseReduction: Float = 0.5f,
+    val sharpening: Float = 0.3f,
+    val contrast: Float = 1f,
+    val saturation: Float = 1f,
+    val temperature: Float = 0f,
+    val tint: Float = 0f,
+    val nightModeEnabled: Boolean = false,
+    val nightStrength: Float = 0.5f
+) {
+    fun validated(): LumaConfig = copy(
+        name = name.take(40).ifBlank { "Imported Config" },
+        hdrStrength = hdrStrength.coerceIn(0f, 1f),
+        noiseReduction = noiseReduction.coerceIn(0f, 1f),
+        sharpening = sharpening.coerceIn(0f, 1f),
+        contrast = contrast.coerceIn(0.5f, 2f),
+        saturation = saturation.coerceIn(0f, 2f),
+        temperature = temperature.coerceIn(-100f, 100f),
+        tint = tint.coerceIn(-100f, 100f),
+        nightStrength = nightStrength.coerceIn(0f, 1f)
+    )
+
+    fun toJson(): JSONObject = JSONObject().apply {
+        put("format", "LUMA_CONFIG")
+        put("version", 1)
+        put("name", name)
+        put("hdrEnabled", hdrEnabled)
+        put("hdrStrength", hdrStrength)
+        put("noiseReduction", noiseReduction)
+        put("sharpening", sharpening)
+        put("contrast", contrast)
+        put("saturation", saturation)
+        put("temperature", temperature)
+        put("tint", tint)
+        put("nightModeEnabled", nightModeEnabled)
+        put("nightStrength", nightStrength)
+    }
+
+    companion object {
+        fun fromJson(json: JSONObject): LumaConfig {
+            require(json.optString("format") == "LUMA_CONFIG") {
+                "File bukan konfigurasi LUMA"
+            }
+            require(json.optInt("version", 0) == 1) {
+                "Versi konfigurasi tidak didukung"
+            }
+            return LumaConfig(
+                name = json.optString("name", "Imported Config"),
+                hdrEnabled = json.optBoolean("hdrEnabled", true),
+                hdrStrength = json.optDouble("hdrStrength", .5).toFloat(),
+                noiseReduction = json.optDouble("noiseReduction", .5).toFloat(),
+                sharpening = json.optDouble("sharpening", .3).toFloat(),
+                contrast = json.optDouble("contrast", 1.0).toFloat(),
+                saturation = json.optDouble("saturation", 1.0).toFloat(),
+                temperature = json.optDouble("temperature", 0.0).toFloat(),
+                tint = json.optDouble("tint", 0.0).toFloat(),
+                nightModeEnabled = json.optBoolean("nightModeEnabled", false),
+                nightStrength = json.optDouble("nightStrength", .5).toFloat()
+            ).validated()
+        }
+    }
+}
+
+private class LumaConfigStore(context: Context) {
+    private val prefs = context.getSharedPreferences("luma_config_engine", Context.MODE_PRIVATE)
+    private val prefix = "profile_"
+
+    fun builtIns() = listOf(
+        LumaConfig(name = "LUMA Natural"),
+        LumaConfig(name = "LUMA HDR+", hdrStrength = .8f, noiseReduction = .65f,
+            sharpening = .45f, contrast = 1.05f),
+        LumaConfig(name = "LUMA Night", hdrStrength = .9f, noiseReduction = .9f,
+            sharpening = .25f, nightModeEnabled = true, nightStrength = .9f),
+        LumaConfig(name = "LUMA Cinematic", hdrStrength = .35f, noiseReduction = .3f,
+            sharpening = .25f, contrast = 1.15f, saturation = .9f)
+    )
+
+    fun all(): List<LumaConfig> {
+        val saved = prefs.all.filterKeys { it.startsWith(prefix) }.values.mapNotNull { raw ->
+            runCatching { LumaConfig.fromJson(JSONObject(raw as String)) }.getOrNull()
+        }
+        return (saved + builtIns()).distinctBy { it.name }
+    }
+
+    fun save(config: LumaConfig) {
+        val safe = config.validated()
+        prefs.edit().putString(prefix + safe.name, safe.toJson().toString()).apply()
+    }
+
+    fun active(): LumaConfig {
+        val name = prefs.getString("active", "LUMA Natural") ?: "LUMA Natural"
+        return all().firstOrNull { it.name == name } ?: builtIns().first()
+    }
+
+    fun activate(config: LumaConfig) {
+        save(config)
+        prefs.edit().putString("active", config.name).apply()
+    }
+
+    fun import(context: Context, uri: android.net.Uri): LumaConfig {
+        val raw = context.contentResolver.openInputStream(uri)?.use {
+            it.bufferedReader().readText()
+        } ?: error("File tidak bisa dibuka")
+        require(raw.length <= 100_000) { "File konfigurasi terlalu besar" }
+        val config = LumaConfig.fromJson(JSONObject(raw))
+        save(config)
+        activate(config)
+        return config
+    }
+
+    fun export(context: Context, uri: android.net.Uri, config: LumaConfig) {
+        context.contentResolver.openOutputStream(uri)?.use {
+            it.write(config.validated().toJson().toString(4).toByteArray(Charsets.UTF_8))
+        } ?: error("File tujuan tidak bisa dibuka")
+    }
+}
+
 class MainActivity : ComponentActivity() {
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -178,6 +301,37 @@ private fun LumaCameraApp() {
     val lifecycle = LocalLifecycleOwner.current
     val executor = remember { ContextCompat.getMainExecutor(context) }
     val prefs = remember { context.getSharedPreferences("luma_settings", 0) }
+
+    val configStore = remember { LumaConfigStore(context) }
+    var activeConfig by remember { mutableStateOf(configStore.active()) }
+    var configOpen by remember { mutableStateOf(false) }
+    var configMessage by remember { mutableStateOf("") }
+    var pendingExportConfig by remember { mutableStateOf<LumaConfig?>(null) }
+    val importConfigLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching { configStore.import(context, uri) }
+                .onSuccess {
+                    activeConfig = it
+                    configMessage = "Config ${it.name} berhasil diimpor"
+                }
+                .onFailure {
+                    configMessage = "Import gagal: ${it.message ?: "file tidak valid"}"
+                }
+        }
+    }
+    val exportConfigLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        val config = pendingExportConfig
+        if (uri != null && config != null) {
+            runCatching { configStore.export(context, uri, config) }
+                .onSuccess { configMessage = "Config berhasil diekspor" }
+                .onFailure { configMessage = "Export gagal: ${it.message ?: "kesalahan file"}" }
+        }
+        pendingExportConfig = null
+    }
 
     var language by remember { mutableStateOf(prefs.getString("language", "id") ?: "id") }
     val en = language == "en"
@@ -389,7 +543,7 @@ private fun LumaCameraApp() {
             Torch: ${if (camera?.cameraInfo?.hasFlashUnit() == true) "AVAILABLE" else "NOT DETECTED"}
             Photo flash: ${flashMode.label}
             Video quality: $quality
-            FPS pilihan: $fps (UI selection; sensor range belum dikunci)
+            FPS: 30 (Recorder default; perangkat dapat membatasi encoder)
             Front camera: depends on device CameraX/HAL compatibility
             Motion Photo: companion MP4 only, not a single Motion Photo file
         """.trimIndent()
@@ -400,8 +554,20 @@ private fun LumaCameraApp() {
             val source = BitmapFactory.decodeFile(temp.absolutePath) ?: error("Cannot decode photo")
             val outputBitmap = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(outputBitmap)
+            val config = activeConfig.validated()
+            val combinedMatrix = ColorMatrix(filter.matrix).apply {
+                postConcat(ColorMatrix().apply { setSaturation(config.saturation) })
+                val c = config.contrast
+                val offset = 128f * (1f - c)
+                postConcat(ColorMatrix(floatArrayOf(
+                    c,0f,0f,0f,offset + config.temperature * .12f,
+                    0f,c,0f,0f,offset + config.tint * .04f,
+                    0f,0f,c,0f,offset - config.temperature * .12f,
+                    0f,0f,0f,1f,0f
+                )))
+            }
             val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                colorFilter = ColorMatrixColorFilter(ColorMatrix(filter.matrix))
+                colorFilter = ColorMatrixColorFilter(combinedMatrix)
             }
             canvas.drawBitmap(source, 0f, 0f, paint)
             val values = ContentValues().apply {
@@ -558,9 +724,7 @@ private fun LumaCameraApp() {
                                     CompactTopOption(quality, onClick = {
                                         if (!isRecording) quality = if (quality == "1080p") "720p" else "1080p"
                                     })
-                                    CompactTopOption("$fps FPS", onClick = {
-                                        if (!isRecording) fps = if (fps == "30") "60" else "30"
-                                    })
+                                    CompactTopOption("30 FPS", onClick = { status = "FPS ditentukan oleh kemampuan encoder perangkat" })
                                 }
                             }
                             SmallGlassButton(glass, {
@@ -603,48 +767,39 @@ private fun LumaCameraApp() {
                             }.distinct()
 
                             Row(
-                                Modifier.fillMaxWidth(.76f).lumaGlass(glass, RoundedCornerShape(30.dp))
-                                    .padding(horizontal = 11.dp, vertical = 5.dp),
+                                Modifier.fillMaxWidth(.84f)
+                                    .lumaGlass(glass, RoundedCornerShape(30.dp))
+                                    .pointerInput(minZoom, maxZoom, isRecording) {
+                                        detectHorizontalDragGestures { _, dragAmount ->
+                                            if (maxZoom > minZoom) {
+                                                val sensitivity = (maxZoom - minZoom) / 260f
+                                                zoom = (zoom + dragAmount * sensitivity)
+                                                    .coerceIn(minZoom, maxZoom)
+                                            }
+                                        }
+                                    }
+                                    .padding(horizontal = 8.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.SpaceEvenly
                             ) {
                                 Text(
                                     String.format(Locale.US, "%.1fx", zoom),
-                                    color = LumaGold, fontSize = 11.sp, fontWeight = FontWeight.Bold
+                                    color = LumaGold, fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier.padding(horizontal = 5.dp)
                                 )
-                                Slider(
-                                    value = zoom.coerceIn(minZoom, maxZoom),
-                                    onValueChange = { zoom = it },
-                                    valueRange = minZoom..maxZoom,
-                                    modifier = Modifier.weight(1f).height(28.dp),
-                                    enabled = !isRecording && maxZoom > minZoom,
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = Color.White,
-                                        activeTrackColor = LumaGold,
-                                        inactiveTrackColor = Color.White.copy(.25f)
-                                    )
-                                )
-                            }
-
-                            Spacer(Modifier.height(5.dp))
-                            Row(
-                                Modifier.lumaGlass(glass, RoundedCornerShape(30.dp))
-                                    .padding(horizontal = 5.dp, vertical = 4.dp),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
                                 zoomOptions.forEach { factor ->
-                                    val selected = abs(zoom - factor) < .09f
+                                    val selected = abs(zoom - factor) < .10f
                                     val bg by animateColorAsState(
                                         if (selected) Color.White else Color.Transparent,
                                         label = "zoom-preset"
                                     )
                                     Box(
                                         Modifier.clip(CircleShape).background(bg)
-                                            .clickable(enabled = !isRecording) {
+                                            .clickable {
                                                 zoom = factor.coerceIn(minZoom, maxZoom)
                                             }
-                                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                                            .padding(horizontal = 10.dp, vertical = 7.dp),
                                         contentAlignment = Alignment.Center
                                     ) {
                                         Text(
@@ -875,7 +1030,7 @@ private fun LumaCameraApp() {
                                 }
                             }
                             Text(
-                                "LUMA CAMERA · OKTAA · v1.1",
+                                "LUMA CAMERA · OKTAA · v1.2",
                                 color = LumaWhite.copy(.55f), fontSize = 7.sp, letterSpacing = 1.3.sp
                             )
                         }
@@ -932,16 +1087,7 @@ private fun LumaCameraApp() {
                                         }
                                     }
                                     Text(t.fps, color = LumaGold, fontWeight = FontWeight.Bold)
-                                    Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                                        listOf("30", "60").forEach {
-                                            FilterChip(
-                                                selected = fps == it,
-                                                onClick = { fps = it },
-                                                label = { Text("$it FPS") },
-                                                enabled = !isRecording
-                                            )
-                                        }
-                                    }
+                                    Text("30 FPS (mode standar Recorder)", fontSize = 12.sp, color = Color.Gray)
                                     Text("Photo flash: ${flashMode.label}", color = LumaGold, fontWeight = FontWeight.Bold)
                                     Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
                                         FlashMode.values().forEach { item ->
@@ -959,16 +1105,90 @@ private fun LumaCameraApp() {
                                             )
                                         }
                                     }
+                                    OutlinedButton(onClick = { configOpen = true }) {
+                                        Text("LUMA Config Manager · ${activeConfig.name}")
+                                    }
                                     OutlinedButton(onClick = {
                                         diagnosticText = scanDiagnostics()
                                         diagnosticsOpen = true
                                     }) { Text(t.scan) }
-                                    Text("Luma Camera v1.1", fontWeight = FontWeight.Bold)
+                                    Text("Luma Camera v1.2", fontWeight = FontWeight.Bold)
                                     Text("Developer: Oktaa", fontSize = 12.sp)
                                 }
                             },
                             confirmButton = {
                                 TextButton(onClick = { settingsOpen = false }) { Text(t.done) }
+                            }
+                        )
+                    }
+
+                    if (configOpen) {
+                        AlertDialog(
+                            onDismissRequest = { configOpen = false },
+                            title = { Text("LUMA Config Manager") },
+                            text = {
+                                Column(
+                                    modifier = Modifier.heightIn(max = 420.dp)
+                                        .verticalScroll(rememberScrollState()),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Text("Config aktif: ${activeConfig.name}", color = LumaGold,
+                                        fontWeight = FontWeight.Bold)
+                                    configStore.all().forEach { profile ->
+                                        Row(
+                                            Modifier.fillMaxWidth()
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(
+                                                    if (activeConfig.name == profile.name)
+                                                        LumaGold.copy(.14f) else Color.White.copy(.04f)
+                                                )
+                                                .clickable {
+                                                    configStore.activate(profile)
+                                                    activeConfig = profile
+                                                    configMessage = "Config diterapkan: ${profile.name}"
+                                                }
+                                                .padding(10.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(Modifier.weight(1f)) {
+                                                Text(profile.name, color = LumaWhite,
+                                                    fontWeight = FontWeight.SemiBold)
+                                                Text(
+                                                    "Saturation ${"%.2f".format(Locale.US, profile.saturation)} · " +
+                                                        "Contrast ${"%.2f".format(Locale.US, profile.contrast)}",
+                                                    color = LumaWhite.copy(.6f), fontSize = 10.sp
+                                                )
+                                            }
+                                            if (activeConfig.name == profile.name) {
+                                                Text("AKTIF", color = LumaGold, fontSize = 9.sp)
+                                            }
+                                        }
+                                    }
+                                    if (configMessage.isNotBlank()) {
+                                        Text(configMessage, color = LumaGold, fontSize = 11.sp)
+                                    }
+                                    Text(
+                                        "Catatan: config saat ini menerapkan filter warna, saturasi, " +
+                                            "kontras, temperatur, dan tint pada hasil foto. HDR multi-frame " +
+                                            "dan night stacking belum diaktifkan oleh CameraX pipeline ini.",
+                                        color = Color.Gray, fontSize = 10.sp
+                                    )
+                                }
+                            },
+                            confirmButton = {
+                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                    TextButton(onClick = {
+                                        importConfigLauncher.launch(arrayOf("application/json", "text/*"))
+                                    }) { Text("IMPORT") }
+                                    TextButton(onClick = {
+                                        pendingExportConfig = activeConfig
+                                        exportConfigLauncher.launch(
+                                            activeConfig.name.replace(" ", "_") + ".luma.json"
+                                        )
+                                    }) { Text("EXPORT") }
+                                    TextButton(onClick = { configOpen = false }) { Text("TUTUP") }
+                                }
                             }
                         )
                     }
