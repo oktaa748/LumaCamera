@@ -31,7 +31,11 @@ jobs:
       - name: Extract UI v0.2
         run: |
           unzip -q LumaCamera-UI-v0.2.zip -d /tmp/luma
-
+      - name: Use updated MainActivity when present
+        run: |
+          if [ -f MainActivity.kt ]; then
+            cp MainActivity.kt /tmp/luma/LumaCamera/app/src/main/java/com/luma/camera/MainActivity.kt
+          fi
       - name: Show project source for debugging
         run: |
           echo "=== PROJECT FILES ==="
