@@ -87,6 +87,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -318,6 +321,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun LumaCameraApp() {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val executor = remember { ContextCompat.getMainExecutor(context) }
     val prefs = remember { context.getSharedPreferences("luma_settings", 0) }
     val scope = rememberCoroutineScope()
@@ -748,6 +752,27 @@ private fun LumaCameraApp() {
         if (granted && engine != null && surface != null && previewWidth > 0 && previewHeight > 0) {
             camera2Ready = false; engine.open(surface, previewWidth, previewHeight, facing)
         }
+    }
+
+    DisposableEffect(lifecycleOwner, camera2Engine, granted, facing, previewTexture, previewWidth, previewHeight) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_STOP -> {
+                    camera2Ready = false
+                    camera2Engine?.pauseCamera()
+                }
+                Lifecycle.Event.ON_START -> {
+                    val engine = camera2Engine
+                    val surface = previewTexture
+                    if (granted && engine != null && surface != null && previewWidth > 0 && previewHeight > 0) {
+                        engine.open(surface, previewWidth, previewHeight, facing)
+                    }
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     fun doCapture() {
