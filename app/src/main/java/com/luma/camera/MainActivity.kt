@@ -935,7 +935,7 @@ private fun LumaCameraApp() {
                 Box(Modifier.fillMaxSize().background(Color.Black)) {
                     val full = ratio == "9:16"
                     val previewModifier = if (full) Modifier.fillMaxSize()
-                    else Modifier.statusBarsPadding().padding(top = 12.dp, bottom = 0.dp)
+                    else Modifier.statusBarsPadding().padding(top = 4.dp, bottom = 0.dp)
                         .fillMaxWidth().aspectRatio(0.78f)
 
                     // ===== PREVIEW + OVERLAY =====
