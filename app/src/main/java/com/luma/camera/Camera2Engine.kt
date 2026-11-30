@@ -465,22 +465,26 @@ class Camera2Engine(
                 val rect = sensorRect ?: return@post
                 val x = (rect.left + normalizedX.coerceIn(0f, 1f) * rect.width()).toInt()
                 val y = (rect.top + normalizedY.coerceIn(0f, 1f) * rect.height()).toInt()
-                val half = min(rect.width(), rect.height()) / 12
-                val left = (x - half).coerceIn(rect.left, rect.right - 1)
-                val top = (y - half).coerceIn(rect.top, rect.bottom - 1)
+                val half = (min(rect.width(), rect.height()) / 12).coerceAtLeast(1)
+                val left = (x - half).coerceIn(rect.left, rect.right - 2)
+                val top = (y - half).coerceIn(rect.top, rect.bottom - 2)
                 val region = android.hardware.camera2.params.MeteringRectangle(
                     Rect(left, top, min(left + half * 2, rect.right),
                         min(top + half * 2, rect.bottom)),
                     android.hardware.camera2.params.MeteringRectangle.METERING_WEIGHT_MAX
                 )
-                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
-                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
-                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
-                activeSession.capture(builder.build(), null, handler)
-                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                val maxAfRegions = characteristics?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AF) ?: 0
+                val maxAeRegions = characteristics?.get(CameraCharacteristics.CONTROL_MAX_REGIONS_AE) ?: 0
+                if (maxAfRegions > 0) builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                if (maxAeRegions > 0) builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+                if (maxAfRegions > 0) {
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                    activeSession.capture(builder.build(), null, handler)
+                    builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                }
                 activeSession.setRepeatingRequest(builder.build(), null, handler)
             } catch (t: Throwable) {
-                listener.onCameraError("Focus failed: ${t.message}")
+                listener.onCameraError("Focus failed: ${t.javaClass.simpleName}: ${t.message ?: "unknown"}")
             }
         }
     }
