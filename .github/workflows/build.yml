@@ -1,68 +1,27 @@
-
-
-name: Build Luma Camera APK
+name: Build Luma Camera APK (manual fallback)
 
 on:
   workflow_dispatch:
-  push:
-    paths:
-      - 'LumaCamera-UI-v0.2.zip'
-      - 'MainActivity.kt'
-      - 'app-build.gradle.kts'
-      - '.github/workflows/build.yml'
 
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Setup Java
+      - name: Setup JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.9'
-
-      - name: Extract UI v0.2
+      - name: Build APK from repository source
         run: |
-          unzip -q LumaCamera-UI-v0.2.zip -d /tmp/luma
-
-      - name: Apply updated app Gradle when present
-        run: |
-          if [ -f app-build.gradle.kts ]; then
-            cp app-build.gradle.kts /tmp/luma/LumaCamera/app/build.gradle.kts
-          fi
-
-      - name: Use updated MainActivity when present
-        run: |
-          if [ -f MainActivity.kt ]; then
-            cp MainActivity.kt /tmp/luma/LumaCamera/app/src/main/java/com/luma/camera/MainActivity.kt
-          fi
-
-      - name: Show project source for debugging
-        run: |
-          echo "=== PROJECT FILES ==="
-          find /tmp/luma -type f
-          echo "=== APP GRADLE ==="
-          cat /tmp/luma/LumaCamera/app/build.gradle.kts
-          echo "=== MAIN ACTIVITY ==="
-          sed -n '1,1000p' /tmp/luma/LumaCamera/app/src/main/java/com/luma/camera/MainActivity.kt
-          echo "=== ANDROID MANIFEST ==="
-          find /tmp/luma -name AndroidManifest.xml -exec cat {} \;
-
-      - name: Build APK
-        working-directory: /tmp/luma/LumaCamera
-        run: gradle assembleDebug
-
+          chmod +x gradlew
+          ./gradlew assembleDebug
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: LumaCamera-debug
-          path: /tmp/luma/LumaCamera/app/build/outputs/apk/debug/app-debug.apk
+          name: Luma-Camera-v2.4-arm64-manual
+          path: app/build/outputs/apk/debug/app-debug.apk
