@@ -106,11 +106,29 @@ class Camera2Engine(
         handler.post {
             try {
                 closeCameraOnThread()
-                val selectedId = manager.cameraIdList.firstOrNull { id ->
-                    manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == facing
+                // Prefer the logical back camera when the device exposes one. This lets
+                // Camera2/HAL manage its physical wide/ultrawide/tele modules through zoom ratio.
+                val candidates = manager.cameraIdList.mapNotNull { id ->
+                    runCatching { id to manager.getCameraCharacteristics(id) }.getOrNull()
+                }.filter { (_, info) ->
+                    info.get(CameraCharacteristics.LENS_FACING) == facing
+                }
+                val selected = candidates.maxByOrNull { (_, info) ->
+                    val caps = info.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                        ?: intArrayOf()
+                    val logical = android.os.Build.VERSION.SDK_INT >= 28 &&
+                        caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
+                    val level = info.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)
+                    (if (logical) 100 else 0) +
+                        when (level) {
+                            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> 30
+                            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> 20
+                            CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> 10
+                            else -> 0
+                        }
                 } ?: throw IllegalStateException("Requested camera facing is unavailable")
-
-                val c = manager.getCameraCharacteristics(selectedId)
+                val selectedId = selected.first
+                val c = selected.second
                 characteristics = c
                 sensorRect = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
                 val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
