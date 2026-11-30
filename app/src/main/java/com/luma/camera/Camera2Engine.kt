@@ -226,7 +226,7 @@ class Camera2Engine(
     }
 
 
-    fun startRecording(output: File, withAudio: Boolean = true) {
+    fun startRecording(output: File, withAudio: Boolean = true, targetHeight: Int = 1080) {
         handler.post {
             val camera = device ?: return@post listener.onCameraError("Camera is not ready")
             if (recording) return@post
@@ -235,9 +235,10 @@ class Camera2Engine(
                 val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                     ?: error("Stream configuration unavailable")
                 val sizes = map.getOutputSizes(MediaRecorder::class.java)?.toList().orEmpty()
-                val size = sizes.filter { it.width <= 1920 && it.height <= 1080 }
+                val maxLongEdge = if (targetHeight <= 720) 1280 else 1920
+                val size = sizes.filter { max(it.width, it.height) <= maxLongEdge }
                     .maxByOrNull { it.width.toLong() * it.height }
-                    ?: sizes.maxByOrNull { it.width.toLong() * it.height }
+                    ?: sizes.minByOrNull { abs(max(it.width, it.height) - maxLongEdge) }
                     ?: Size(1280, 720)
                 val recorder = if (android.os.Build.VERSION.SDK_INT >= 31) MediaRecorder(appContext)
                     else {
@@ -253,7 +254,7 @@ class Camera2Engine(
                     setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                     setOutputFile(output.absolutePath)
                     setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-                    setVideoEncodingBitRate(12000000)
+                    setVideoEncodingBitRate(if (targetHeight <= 720) 6500000 else 12000000)
                     setVideoFrameRate(30)
                     setVideoSize(size.width, size.height)
                     if (withAudio) {
@@ -289,6 +290,9 @@ class Camera2Engine(
                                         CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
                                     applyCommonControls(this)
                                 }
+                                // Keep the active encoder target when torch/exposure controls
+                                // update the repeating request during a recording.
+                                repeatingBuilder = request
                                 configured.setRepeatingRequest(request.build(), null, handler)
                                 recorder.start()
                                 recording = true
@@ -363,7 +367,12 @@ class Camera2Engine(
     }
 
     fun setZoom(ratio: Float) {
-        currentZoom = ratio.coerceAtLeast(1f)
+        val c = characteristics
+        val range = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            c?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+        } else null
+        currentZoom = if (range != null) ratio.coerceIn(range.lower, range.upper)
+            else ratio.coerceAtLeast(1f)
         handler.post { applyRepeatingRequest() }
     }
 
@@ -430,14 +439,17 @@ class Camera2Engine(
         val c = characteristics ?: return
         val active = sensorRect
         if (active != null) {
-            val maxZoom = (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
-                .coerceAtLeast(1f)
-            val zoom = currentZoom.coerceIn(1f, maxZoom)
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                // Logical multi-camera devices can switch physical lenses through the HAL
-                // when CONTROL_ZOOM_RATIO is used (rather than a manual crop alone).
-                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
+            val range = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                c.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            } else null
+            if (range != null) {
+                // A logical multi-camera may expose values below 1x for its ultrawide module.
+                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO,
+                    currentZoom.coerceIn(range.lower, range.upper))
             } else {
+                val maxZoom = (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
+                    .coerceAtLeast(1f)
+                val zoom = currentZoom.coerceIn(1f, maxZoom)
                 val cropWidth = (active.width() / zoom).toInt()
                 val cropHeight = (active.height() / zoom).toInt()
                 val left = active.centerX() - cropWidth / 2
