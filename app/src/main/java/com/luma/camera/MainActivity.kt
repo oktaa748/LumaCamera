@@ -326,6 +326,9 @@ class MainActivity : ComponentActivity() {
 private fun LumaCameraApp() {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    var lifecycleStarted by remember(lifecycleOwner) {
+        mutableStateOf(lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED))
+    }
     val executor = remember { ContextCompat.getMainExecutor(context) }
     val prefs = remember { context.getSharedPreferences("luma_settings", 0) }
     val scope = rememberCoroutineScope()
@@ -765,26 +768,27 @@ private fun LumaCameraApp() {
         onDispose { camera2Ready = false; camera2Engine = null; engine.close() }
     }
 
-    LaunchedEffect(granted, facing, previewTexture, previewWidth, previewHeight, camera2Engine) {
-        val engine = camera2Engine; val surface = previewTexture
-        if (granted && engine != null && surface != null && previewWidth > 0 && previewHeight > 0) {
-            camera2Ready = false; engine.open(surface, previewWidth, previewHeight, facing)
+    LaunchedEffect(granted, facing, previewTexture, previewWidth, previewHeight, camera2Engine, lifecycleStarted) {
+        val engine = camera2Engine
+        val surface = previewTexture
+        if (lifecycleStarted && granted && engine != null && surface != null &&
+            previewWidth > 0 && previewHeight > 0
+        ) {
+            camera2Ready = false
+            engine.open(surface, previewWidth, previewHeight, facing)
         }
     }
 
-    DisposableEffect(lifecycleOwner, camera2Engine, granted, facing, previewTexture, previewWidth, previewHeight) {
+    DisposableEffect(lifecycleOwner, camera2Engine) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_STOP -> {
+                    lifecycleStarted = false
                     camera2Ready = false
                     camera2Engine?.pauseCamera()
                 }
                 Lifecycle.Event.ON_START -> {
-                    val engine = camera2Engine
-                    val surface = previewTexture
-                    if (granted && engine != null && surface != null && previewWidth > 0 && previewHeight > 0) {
-                        engine.open(surface, previewWidth, previewHeight, facing)
-                    }
+                    lifecycleStarted = true
                 }
                 else -> Unit
             }
