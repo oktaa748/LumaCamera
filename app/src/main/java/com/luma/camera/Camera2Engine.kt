@@ -178,34 +178,48 @@ class Camera2Engine(
         preview: Surface,
         reader: ImageReader
     ) {
-        val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
-            addTarget(preview)
-            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-            set(CaptureRequest.CONTROL_AF_MODE,
-                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-        }
-        repeatingBuilder = builder
-        camera.createCaptureSession(
-            listOf(preview, reader.surface),
-            object : CameraCaptureSession.StateCallback() {
-                override fun onConfigured(configured: CameraCaptureSession) {
-                    if (device !== camera) {
-                        configured.close()
-                        return
+        try {
+            if (!preview.isValid) error("Preview surface is invalid")
+            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+                addTarget(preview)
+                set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                set(CaptureRequest.CONTROL_AF_MODE,
+                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+            }
+            repeatingBuilder = builder
+            camera.createCaptureSession(
+                listOf(preview, reader.surface),
+                object : CameraCaptureSession.StateCallback() {
+                    override fun onConfigured(configured: CameraCaptureSession) {
+                        if (device !== camera) {
+                            configured.close()
+                            return
+                        }
+                        try {
+                            session = configured
+                            applyRepeatingRequest()
+                            listener.onPreviewReady()
+                        } catch (t: Throwable) {
+                            runCatching { configured.close() }
+                            listener.onCameraError(
+                                "Preview activation failed: ${t.javaClass.simpleName}: ${t.message ?: "unknown"}"
+                            )
+                        }
                     }
-                    session = configured
-                    applyRepeatingRequest()
-                    listener.onPreviewReady()
-                }
 
-                override fun onConfigureFailed(failed: CameraCaptureSession) {
-                    failed.close()
-                    listener.onCameraError("Camera2 session configuration failed")
-                }
-            },
-            handler
-        )
+                    override fun onConfigureFailed(failed: CameraCaptureSession) {
+                        failed.close()
+                        listener.onCameraError("Camera2 session configuration failed")
+                    }
+                },
+                handler
+            )
+        } catch (t: Throwable) {
+            listener.onCameraError(
+                "Preview session failed: ${t.javaClass.simpleName}: ${t.message ?: "unknown"}"
+            )
+        }
     }
 
     /** Release camera hardware while keeping the engine thread reusable for resume. */
