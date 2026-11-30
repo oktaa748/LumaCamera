@@ -47,6 +47,7 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -552,7 +553,7 @@ private fun LumaCameraApp() {
 
     val animZoom by animateFloatAsState(
         targetValue = zoom.coerceIn(userMin, userMax.coerceAtLeast(userMin)),
-        animationSpec = if (zoomByTap) tween(420, easing = FastOutSlowInEasing) else tween(80),
+        animationSpec = if (zoomByTap) tween(420, easing = FastOutSlowInEasing) else snap(),
         label = "zoom"
     )
 
