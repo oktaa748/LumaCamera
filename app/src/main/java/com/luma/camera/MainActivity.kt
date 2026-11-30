@@ -10,12 +10,15 @@ import android.graphics.Canvas as AndroidCanvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import android.graphics.Matrix
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.os.Build
 import android.os.Bundle
 import android.view.TextureView
+import android.util.Size
 import android.provider.MediaStore
 
 import androidx.activity.ComponentActivity
@@ -100,6 +103,7 @@ import java.util.Locale
 
 import org.json.JSONObject
 import kotlin.math.abs
+import kotlin.math.max
 
 private val LumaBlack = Color(0xFF08090B)
 private val LumaGold = Color(0xFFD9B64D)
@@ -395,6 +399,7 @@ private fun LumaCameraApp() {
     var previewTexture by remember { mutableStateOf<SurfaceTexture?>(null) }
     var previewWidth by remember { mutableIntStateOf(0) }
     var previewHeight by remember { mutableIntStateOf(0) }
+    var previewBufferSize by remember { mutableStateOf<Size?>(null) }
     var recordingIsCompanion by remember { mutableStateOf(false) }
     var isRecording by remember { mutableStateOf(false) }
     var videoStabilization by remember { mutableStateOf(prefs.getBoolean("video_stabilization", true)) }
@@ -724,6 +729,7 @@ private fun LumaCameraApp() {
                 camera2Engine?.setVideoStabilization(videoStabilization)
                 camera2Engine?.setPhotoFlashMode(when (flashMode) { FlashMode.OFF -> 0; FlashMode.AUTO -> 1; FlashMode.ON -> 2 })
             }
+            override fun onPreviewSizeChosen(size: Size) { previewBufferSize = size }
             override fun onPreviewReady() { camera2Ready = true }
             override fun onCameraError(message: String) { camera2Ready = false; status = "CAMERA ERROR: $message" }
             override fun onJpegCaptured(bytes: ByteArray) {
@@ -907,6 +913,43 @@ private fun LumaCameraApp() {
                         Box(Modifier.fillMaxSize().blur(blurR)) {
                             AndroidView(
                                 factory = { textureView },
+                                update = { view ->
+                                    val buffer = previewBufferSize
+                                    val characteristics = camera2Characteristics
+                                    if (buffer != null && characteristics != null && view.width > 0 && view.height > 0) {
+                                        val displayDegrees = when (view.display?.rotation ?: 0) {
+                                            android.view.Surface.ROTATION_90 -> 90
+                                            android.view.Surface.ROTATION_180 -> 180
+                                            android.view.Surface.ROTATION_270 -> 270
+                                            else -> 0
+                                        }
+                                        val sensor = characteristics.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+                                        val rotation = if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
+                                            (sensor + displayDegrees) % 360
+                                        } else {
+                                            (sensor - displayDegrees + 360) % 360
+                                        }
+                                        val matrix = Matrix()
+                                        val viewRect = RectF(0f, 0f, view.width.toFloat(), view.height.toFloat())
+                                        val bufferRect = RectF(0f, 0f, buffer.height.toFloat(), buffer.width.toFloat())
+                                        val cx = viewRect.centerX()
+                                        val cy = viewRect.centerY()
+                                        if (rotation == 90 || rotation == 270) {
+                                            bufferRect.offset(cx - bufferRect.centerX(), cy - bufferRect.centerY())
+                                            matrix.setRectToRect(viewRect, bufferRect, Matrix.ScaleToFit.FILL)
+                                            val scale = max(
+                                                view.width.toFloat() / buffer.height,
+                                                view.height.toFloat() / buffer.width
+                                            )
+                                            matrix.postScale(scale, scale, cx, cy)
+                                        }
+                                        matrix.postRotate(rotation.toFloat(), cx, cy)
+                                        if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
+                                            matrix.postScale(-1f, 1f, cx, cy)
+                                        }
+                                        view.setTransform(matrix)
+                                    }
+                                },
                                 modifier = Modifier.fillMaxSize()
                                     .pointerInput(camera2Ready, userMin, userMax) {
                                         detectTransformGestures { _, _, zoomChange, _ ->
