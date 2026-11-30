@@ -226,7 +226,9 @@ class Camera2Engine(
                         try {
                             session = configured
                             if (!applyRepeatingRequest {
-                                    listener.onPreviewReady()
+                                    if (device === camera && session === configured) {
+                                        listener.onPreviewReady()
+                                    }
                                 }) {
                                 runCatching { configured.close() }
                                 session = null
