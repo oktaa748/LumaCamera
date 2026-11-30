@@ -896,8 +896,8 @@ private fun LumaCameraApp() {
                                             ) {
                                                 if (menuOpen) menuOpen = false
                                                 else if (!focusLocked) {
-                                                    focusAt(up.position.x / size.width.coerceAtLeast(1f),
-                                                        up.position.y / size.height.coerceAtLeast(1f), false)
+                                                    focusAt(up.position.x / size.width.toFloat().coerceAtLeast(1f),
+                                                        up.position.y / size.height.toFloat().coerceAtLeast(1f), false)
                                                 }
                                             }
                                         }
