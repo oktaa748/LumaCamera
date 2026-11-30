@@ -37,6 +37,7 @@ class Camera2Engine(
 
     interface Listener {
         fun onCameraOpened(cameraId: String, characteristics: CameraCharacteristics)
+        fun onPreviewReady()
         fun onCameraError(message: String)
         fun onJpegCaptured(bytes: ByteArray)
         fun onVideoRecordingStarted(output: File)
@@ -186,6 +187,7 @@ class Camera2Engine(
                     }
                     session = configured
                     applyRepeatingRequest()
+                    listener.onPreviewReady()
                 }
 
                 override fun onConfigureFailed(failed: CameraCaptureSession) {
