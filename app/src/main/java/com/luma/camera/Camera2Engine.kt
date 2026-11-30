@@ -129,9 +129,18 @@ class Camera2Engine(
                 previewSurface = preview
 
                 val jpegSizes = map.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
-                val jpeg = jpegSizes.maxByOrNull { it.width.toLong() * it.height } ?: Size(1920, 1080)
+                // Avoid pairing the maximum sensor-resolution JPEG stream with the live
+                // preview stream. Some camera HALs reject that combination or become unstable.
+                // Keep full-resolution capture available up to a practical 12 MP stream.
+                val jpeg = jpegSizes
+                    .filter { it.width.toLong() * it.height.toLong() <= 12_000_000L }
+                    .maxByOrNull { it.width.toLong() * it.height }
+                    ?: jpegSizes.minByOrNull {
+                        kotlin.math.abs(it.width.toLong() * it.height - 12_000_000L)
+                    }
+                    ?: Size(1920, 1080)
                 val reader = ImageReader.newInstance(jpeg.width, jpeg.height,
-                    android.graphics.ImageFormat.JPEG, 2)
+                    android.graphics.ImageFormat.JPEG, 3)
                 imageReader = reader
                 reader.setOnImageAvailableListener({ source ->
                     val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
