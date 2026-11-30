@@ -1097,7 +1097,7 @@ private fun LumaCameraApp() {
                 Box(Modifier.fillMaxSize().background(Color.Black)) {
                     val full = ratio == "9:16"
                     val previewModifier = if (full) Modifier.fillMaxSize()
-                    else Modifier.statusBarsPadding().padding(top = 6.dp)
+                    else Modifier.statusBarsPadding().padding(top = 12.dp, bottom = 0.dp)
                         .fillMaxWidth().aspectRatio(3f / 4f)
 
                     // ===== PREVIEW + OVERLAY =====
@@ -1395,20 +1395,57 @@ private fun LumaCameraApp() {
                                     Modifier.fillMaxWidth()
                                         .height(46.dp)
                                         .liquidGlass(CircleShape)
+                                        .pointerInput(mode, isRecording) {
+                                            if (!isRecording) {
+                                                var dragTotal = 0f
+                                                detectHorizontalDragGestures(
+                                                    onDragEnd = {
+                                                        if (abs(dragTotal) > 34f) {
+                                                            val modesNow = ShootMode.values()
+                                                            val current = modesNow.indexOf(mode)
+                                                            val next = (current + if (dragTotal < 0f) 1 else -1)
+                                                                .coerceIn(0, modesNow.lastIndex)
+                                                            mode = modesNow[next]
+                                                            if (mode == ShootMode.VIDEO && !audioGranted) {
+                                                                permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                                            }
+                                                        }
+                                                        dragTotal = 0f
+                                                    },
+                                                    onHorizontalDrag = { _, amount -> dragTotal += amount }
+                                                )
+                                            }
+                                        }
                                         .padding(3.dp)
                                 ) {
                                     val modes = ShootMode.values()
                                     val itemW = maxWidth / modes.size
                                     val idx = modes.indexOf(mode)
+                                    val indicatorScale = remember { Animatable(1f) }
+                                    LaunchedEffect(mode) {
+                                        indicatorScale.snapTo(.88f)
+                                        indicatorScale.animateTo(
+                                            1.08f,
+                                            spring(dampingRatio = .48f, stiffness = 520f)
+                                        )
+                                        indicatorScale.animateTo(
+                                            1f,
+                                            spring(dampingRatio = .62f, stiffness = 620f)
+                                        )
+                                    }
                                     val off by animateDpAsState(
                                         itemW * idx,
-                                        spring(dampingRatio = .75f, stiffness = 380f),
+                                        spring(dampingRatio = .62f, stiffness = 520f),
                                         label = "mode-indicator"
                                     )
                                     Box(
                                         Modifier.offset(x = off)
                                             .width(itemW)
                                             .fillMaxHeight()
+                                            .graphicsLayer {
+                                                scaleX = indicatorScale.value
+                                                scaleY = indicatorScale.value
+                                            }
                                             .clip(CircleShape)
                                             .background(Color.Black.copy(.6f))
                                     )
