@@ -59,9 +59,12 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.awaitPointerEvent
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -1098,7 +1101,7 @@ private fun LumaCameraApp() {
                     val full = ratio == "9:16"
                     val previewModifier = if (full) Modifier.fillMaxSize()
                     else Modifier.statusBarsPadding().padding(top = 12.dp, bottom = 0.dp)
-                        .fillMaxWidth().aspectRatio(3f / 4f)
+                        .fillMaxWidth().aspectRatio(0.78f)
 
                     // ===== PREVIEW + OVERLAY =====
                     Box(previewModifier) {
@@ -1115,10 +1118,23 @@ private fun LumaCameraApp() {
                                             }
                                         }
                                     }
-                                    .pointerInput(camera) {
-                                        detectTapGestures { point ->
-                                            if (menuOpen) menuOpen = false
-                                            else if (!focusLocked) focusAt(point.x, point.y, false)
+                                    .pointerInput(camera, menuOpen, focusLocked) {
+                                        awaitEachGesture {
+                                            val down = awaitFirstDown(
+                                                requireUnconsumed = false,
+                                                pass = PointerEventPass.Initial
+                                            )
+                                            val up = waitForUpOrCancellation(
+                                                pass = PointerEventPass.Initial
+                                            )
+                                            if (up != null &&
+                                                (up.position - down.position).getDistance() < 18.dp.toPx()
+                                            ) {
+                                                if (menuOpen) menuOpen = false
+                                                else if (!focusLocked) {
+                                                    focusAt(up.position.x, up.position.y, false)
+                                                }
+                                            }
                                         }
                                     }
                             )
@@ -1397,23 +1413,41 @@ private fun LumaCameraApp() {
                                         .liquidGlass(CircleShape)
                                         .pointerInput(mode, isRecording) {
                                             if (!isRecording) {
-                                                var dragTotal = 0f
-                                                detectHorizontalDragGestures(
-                                                    onDragEnd = {
-                                                        if (abs(dragTotal) > 34f) {
-                                                            val modesNow = ShootMode.values()
-                                                            val current = modesNow.indexOf(mode)
-                                                            val next = (current + if (dragTotal < 0f) 1 else -1)
-                                                                .coerceIn(0, modesNow.lastIndex)
-                                                            mode = modesNow[next]
-                                                            if (mode == ShootMode.VIDEO && !audioGranted) {
-                                                                permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                                                            }
+                                                awaitEachGesture {
+                                                    val down = awaitFirstDown(
+                                                        requireUnconsumed = false,
+                                                        pass = PointerEventPass.Initial
+                                                    )
+                                                    var endX = down.position.x
+                                                    var endY = down.position.y
+                                                    var dragged = false
+                                                    do {
+                                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                        val change = event.changes.firstOrNull { it.id == down.id }
+                                                            ?: break
+                                                        endX = change.position.x
+                                                        endY = change.position.y
+                                                        val dx = endX - down.position.x
+                                                        val dy = endY - down.position.y
+                                                        if (kotlin.math.abs(dx) > 12.dp.toPx() &&
+                                                            kotlin.math.abs(dx) > kotlin.math.abs(dy)
+                                                        ) {
+                                                            dragged = true
+                                                            change.consume()
                                                         }
-                                                        dragTotal = 0f
-                                                    },
-                                                    onHorizontalDrag = { _, amount -> dragTotal += amount }
-                                                )
+                                                    } while (change.pressed)
+                                                    val dx = endX - down.position.x
+                                                    if (dragged && kotlin.math.abs(dx) > 30.dp.toPx()) {
+                                                        val modesNow = ShootMode.values()
+                                                        val current = modesNow.indexOf(mode)
+                                                        val next = (current + if (dx < 0f) 1 else -1)
+                                                            .coerceIn(0, modesNow.lastIndex)
+                                                        mode = modesNow[next]
+                                                        if (mode == ShootMode.VIDEO && !audioGranted) {
+                                                            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                         .padding(3.dp)
