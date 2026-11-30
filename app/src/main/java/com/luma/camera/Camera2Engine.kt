@@ -16,6 +16,7 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.util.Size
 import android.view.Surface
+import android.view.WindowManager
 import java.io.Closeable
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
@@ -37,6 +38,7 @@ class Camera2Engine(
 
     interface Listener {
         fun onCameraOpened(cameraId: String, characteristics: CameraCharacteristics)
+        fun onPreviewSizeChosen(size: Size)
         fun onPreviewReady()
         fun onCameraError(message: String)
         fun onJpegCaptured(bytes: ByteArray)
@@ -114,7 +116,14 @@ class Camera2Engine(
                 val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
                     ?: throw IllegalStateException("Camera has no stream configuration map")
                 val sizes = map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
-                val chosen = choosePreviewSize(sizes, width, height)
+                val sensorOrientation = c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+                val rotated = sensorOrientation == 90 || sensorOrientation == 270
+                val chosen = choosePreviewSize(
+                    sizes,
+                    if (rotated) height else width,
+                    if (rotated) width else height
+                )
+                listener.onPreviewSizeChosen(chosen)
                 surfaceTexture.setDefaultBufferSize(chosen.width, chosen.height)
                 val preview = Surface(surfaceTexture)
                 previewSurface = preview
@@ -222,8 +231,7 @@ class Camera2Engine(
                         else -> CaptureRequest.CONTROL_AE_MODE_ON
                     })
                     set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
-                    set(CaptureRequest.JPEG_ORIENTATION,
-                        characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
+                    set(CaptureRequest.JPEG_ORIENTATION, jpegOrientation())
                     applyCommonControls(this)
                 }.build()
                 activeSession.capture(request, object : CameraCaptureSession.CaptureCallback() {}, handler)
@@ -270,7 +278,7 @@ class Camera2Engine(
                         setAudioEncodingBitRate(128000)
                         setAudioSamplingRate(44100)
                     }
-                    setOrientationHint(c.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
+                    setOrientationHint(jpegOrientation())
                     prepare()
                 }
                 val recorderSurface = recorder.surface
@@ -482,6 +490,29 @@ class Camera2Engine(
                     CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
                 )) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
             else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+    }
+
+    private fun displayRotationDegrees(): Int {
+        val rotation = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+            appContext.display?.rotation ?: Surface.ROTATION_0
+        } else {
+            @Suppress("DEPRECATION")
+            (appContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager).defaultDisplay.rotation
+        }
+        return when (rotation) {
+            Surface.ROTATION_90 -> 90
+            Surface.ROTATION_180 -> 180
+            Surface.ROTATION_270 -> 270
+            else -> 0
+        }
+    }
+
+    private fun jpegOrientation(): Int {
+        val sensor = characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+        val device = displayRotationDegrees()
+        val front = characteristics?.get(CameraCharacteristics.LENS_FACING) ==
+            CameraCharacteristics.LENS_FACING_FRONT
+        return if (front) (sensor - device + 360) % 360 else (sensor + device) % 360
     }
 
     private fun choosePreviewSize(sizes: List<Size>, width: Int, height: Int): Size {
