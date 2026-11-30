@@ -67,6 +67,7 @@ class Camera2Engine(
     @Volatile private var sensorRect: Rect? = null
     @Volatile private var currentZoom = 1f
     @Volatile private var torchEnabled = false
+    @Volatile private var photoFlashMode = 0 // 0=off, 1=auto, 2=always
     @Volatile private var exposureCompensation = 0
     @Volatile private var stabilizationEnabled = false
     @Volatile private var mediaRecorder: MediaRecorder? = null
@@ -207,7 +208,12 @@ class Camera2Engine(
                     set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                     set(CaptureRequest.CONTROL_AF_MODE,
                         CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    set(CaptureRequest.CONTROL_AE_MODE, when (photoFlashMode) {
+                        1 -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
+                        2 -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
+                        else -> CaptureRequest.CONTROL_AE_MODE_ON
+                    })
+                    set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_OFF)
                     set(CaptureRequest.JPEG_ORIENTATION,
                         characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
                     applyCommonControls(this)
@@ -366,6 +372,10 @@ class Camera2Engine(
         handler.post { applyRepeatingRequest() }
     }
 
+    fun setPhotoFlashMode(mode: Int) {
+        photoFlashMode = mode.coerceIn(0, 2)
+    }
+
     fun setExposureCompensation(value: Int) {
         exposureCompensation = value
         handler.post { applyRepeatingRequest() }
@@ -423,12 +433,18 @@ class Camera2Engine(
             val maxZoom = (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
                 .coerceAtLeast(1f)
             val zoom = currentZoom.coerceIn(1f, maxZoom)
-            val cropWidth = (active.width() / zoom).toInt()
-            val cropHeight = (active.height() / zoom).toInt()
-            val left = active.centerX() - cropWidth / 2
-            val top = active.centerY() - cropHeight / 2
-            builder.set(CaptureRequest.SCALER_CROP_REGION,
-                Rect(left, top, left + cropWidth, top + cropHeight))
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                // Logical multi-camera devices can switch physical lenses through the HAL
+                // when CONTROL_ZOOM_RATIO is used (rather than a manual crop alone).
+                builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, zoom)
+            } else {
+                val cropWidth = (active.width() / zoom).toInt()
+                val cropHeight = (active.height() / zoom).toInt()
+                val left = active.centerX() - cropWidth / 2
+                val top = active.centerY() - cropHeight / 2
+                builder.set(CaptureRequest.SCALER_CROP_REGION,
+                    Rect(left, top, left + cropWidth, top + cropHeight))
+            }
         }
         val range = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
         if (range != null) {
