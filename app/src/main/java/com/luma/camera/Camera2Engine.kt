@@ -8,6 +8,7 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.media.ImageReader
 import android.os.Handler
@@ -83,7 +84,7 @@ class Camera2Engine(
                     ?: 1f).coerceAtLeast(1f),
                 supportsVideoStabilization = c.get(
                     CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES
-                )?.contains(CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+                )?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
             )
         }.getOrNull()
     }
@@ -298,7 +299,7 @@ class Camera2Engine(
             ?: intArrayOf()
         builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
             if (stabilizationEnabled && stabModes.contains(
-                    CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                    CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
                 )) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
             else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
     }
