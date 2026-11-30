@@ -495,6 +495,8 @@ private fun LumaCameraApp() {
     var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
     var recording by remember { mutableStateOf<Recording?>(null) }
     var isRecording by remember { mutableStateOf(false) }
+    var videoStabilization by remember { mutableStateOf(prefs.getBoolean("video_stabilization", true)) }
+    var videoStabilizationSupported by remember { mutableStateOf(false) }
     var flashMode by remember { mutableStateOf(FlashMode.OFF) }
     var torch by remember { mutableStateOf(false) }
 
@@ -746,7 +748,20 @@ private fun LumaCameraApp() {
                         )
                     )
                     .build()
-                val video = VideoCapture.withOutput(recorder)
+                val stabilizationAvailable = try {
+                    val selectedInfo = selector.filter(provider.availableCameraInfos).firstOrNull()
+                    selectedInfo?.let { info ->
+                        Camera2CameraInfo.from(info)
+                            .getCameraCharacteristic(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                            ?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+                    } ?: false
+                } catch (_: Exception) {
+                    false
+                }
+                videoStabilizationSupported = stabilizationAvailable
+                val video = VideoCapture.Builder(recorder)
+                    .setVideoStabilizationEnabled(videoStabilization && stabilizationAvailable)
+                    .build()
 
                 provider.unbindAll()
 
@@ -781,7 +796,7 @@ private fun LumaCameraApp() {
                 bound.cameraControl.enableTorch(false)
                 exposure = 0
                 focusLocked = false
-                status = ""
+                status = if (videoStabilization && !stabilizationAvailable) "STABILIZER TIDAK DIDUKUNG" else ""
                 if (!snapshotShow) switching = false
             } catch (e: Exception) {
                 camera = null
@@ -820,7 +835,7 @@ private fun LumaCameraApp() {
         }
     }
 
-    LaunchedEffect(granted, lensesDetected, facing, ratio, quality, currentLensId, backLenses.size) {
+    LaunchedEffect(granted, lensesDetected, facing, ratio, quality, currentLensId, backLenses.size, videoStabilization) {
         if (granted && lensesDetected && !isRecording) bindCamera()
     }
 
@@ -1762,6 +1777,31 @@ private fun LumaCameraApp() {
                                                 enabled = !isRecording
                                             )
                                         }
+                                    }
+
+                                    Row(
+                                        Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Column(Modifier.weight(1f)) {
+                                            Text("VIDEO STABILIZER", fontWeight = FontWeight.SemiBold)
+                                            Text(
+                                                if (videoStabilizationSupported) "Stabilisasi hardware perangkat"
+                                                else "Dukungan bergantung kamera yang dipilih",
+                                                fontSize = 11.sp, color = Color.Gray
+                                            )
+                                        }
+                                        Switch(
+                                            checked = videoStabilization,
+                                            onCheckedChange = {
+                                                if (!isRecording) {
+                                                    videoStabilization = it
+                                                    prefs.edit().putBoolean("video_stabilization", it).apply()
+                                                }
+                                            },
+                                            enabled = !isRecording
+                                        )
                                     }
 
                                     Text(
