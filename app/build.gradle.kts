@@ -13,9 +13,15 @@ android {
         applicationId = "com.luma.camera"
         minSdk = 26
         targetSdk = 36
-        versionCode = 22
-        versionName = "2.2"
+        versionCode = 23
+        versionName = "2.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        // Luma's primary target is modern 64-bit Android hardware (including Xiaomi 17 Ultra).
+        // Avoid packaging unused 32-bit and emulator native ML runtimes in the install APK.
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
     }
 
     buildTypes {
