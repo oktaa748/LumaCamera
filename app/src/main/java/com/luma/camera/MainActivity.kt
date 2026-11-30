@@ -400,6 +400,7 @@ private fun LumaCameraApp() {
     var previewWidth by remember { mutableIntStateOf(0) }
     var previewHeight by remember { mutableIntStateOf(0) }
     var previewBufferSize by remember { mutableStateOf<Size?>(null) }
+    var previewRotation by remember { mutableIntStateOf(0) }
     var recordingIsCompanion by remember { mutableStateOf(false) }
     var isRecording by remember { mutableStateOf(false) }
     var videoStabilization by remember { mutableStateOf(prefs.getBoolean("video_stabilization", true)) }
@@ -588,13 +589,24 @@ private fun LumaCameraApp() {
 
     fun onFlashClick() {
         if (mode == ShootMode.VIDEO) setTorch(!torch)
-        else if (facing == CameraCharacteristics.LENS_FACING_BACK) cyclePhotoFlash()
-        else status = "FRONT CAMERA: SCREEN FLASH NOT CONFIGURED"
+        else if (facing == CameraCharacteristics.LENS_FACING_BACK &&
+            camera2Characteristics?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        ) cyclePhotoFlash()
+        else status = if (facing == CameraCharacteristics.LENS_FACING_FRONT)
+            "FRONT CAMERA: SCREEN FLASH NOT CONFIGURED"
+        else "FLASH NOT SUPPORTED"
     }
 
     fun focusAt(x: Float, y: Float, lock: Boolean) {
         if (!camera2Ready) return
-        camera2Engine?.focusAt(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))
+        val displayX = if (facing == CameraCharacteristics.LENS_FACING_FRONT) 1f - x else x
+        val (sensorX, sensorY) = when (previewRotation) {
+            90 -> y to (1f - displayX)
+            180 -> (1f - displayX) to (1f - y)
+            270 -> (1f - y) to displayX
+            else -> displayX to y
+        }
+        camera2Engine?.focusAt(sensorX.coerceIn(0f, 1f), sensorY.coerceIn(0f, 1f))
         focusLocked = lock; lastFocusPoint = x to y; status = "FOCUS SET"
     }
 
@@ -616,7 +628,7 @@ private fun LumaCameraApp() {
             LUMA DEVICE CHECK
             Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})
             Model: ${Build.MANUFACTURER} ${Build.MODEL}
-            Camera2 zoom: 1.0x – ${max}x
+            Camera2 zoom: ${minZoom}x – ${max}x
             Lensa belakang: ${if (logical) "logical multi-camera (HAL lens switching)" else "kamera aktif Camera2"}
             Torch: ${if (c?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) "AVAILABLE" else "NOT DETECTED"}
             Photo flash: ${flashMode.label}
@@ -789,7 +801,10 @@ private fun LumaCameraApp() {
 
     fun onShutter() {
         if (mode == ShootMode.VIDEO) {
-            if (isRecording) camera2Engine?.stopRecording() else startCamera2Recording()
+            if (isRecording) {
+                camera2Ready = false
+                camera2Engine?.stopRecording()
+            } else startCamera2Recording()
         } else {
             if (timerJob != null) {
                 timerJob?.cancel()
@@ -929,6 +944,7 @@ private fun LumaCameraApp() {
                                         } else {
                                             (sensor - displayDegrees + 360) % 360
                                         }
+                                        previewRotation = rotation
                                         val matrix = Matrix()
                                         val viewRect = RectF(0f, 0f, view.width.toFloat(), view.height.toFloat())
                                         val bufferRect = RectF(0f, 0f, buffer.height.toFloat(), buffer.width.toFloat())
