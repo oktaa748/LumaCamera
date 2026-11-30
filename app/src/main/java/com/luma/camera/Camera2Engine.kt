@@ -225,7 +225,11 @@ class Camera2Engine(
                         }
                         try {
                             session = configured
-                            applyRepeatingRequest()
+                            if (!applyRepeatingRequest()) {
+                                runCatching { configured.close() }
+                                session = null
+                                return
+                            }
                             listener.onPreviewReady()
                         } catch (t: Throwable) {
                             runCatching { configured.close() }
@@ -481,14 +485,18 @@ class Camera2Engine(
         }
     }
 
-    private fun applyRepeatingRequest() {
-        val activeSession = session ?: return
-        val builder = repeatingBuilder ?: return
-        try {
+    private fun applyRepeatingRequest(): Boolean {
+        val activeSession = session ?: return false
+        val builder = repeatingBuilder ?: return false
+        return try {
             applyCommonControls(builder)
             activeSession.setRepeatingRequest(builder.build(), null, handler)
+            true
         } catch (t: Throwable) {
-            listener.onCameraError("Preview request failed: ${t.message}")
+            listener.onCameraError(
+                "Preview request failed: ${t.javaClass.simpleName}: ${t.message ?: "unknown"}"
+            )
+            false
         }
     }
 
