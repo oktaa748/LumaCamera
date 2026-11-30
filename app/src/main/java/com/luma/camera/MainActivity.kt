@@ -639,7 +639,10 @@ private fun LumaCameraApp() {
             Torch: ${if (c?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) "AVAILABLE" else "NOT DETECTED"}
             Photo flash: ${flashMode.label}
             Video quality: $quality
-            Stabilization: ${if (videoStabilizationSupported) "SUPPORTED" else "NOT DETECTED"}
+            Stabilization EIS: ${if (videoStabilizationSupported) "SUPPORTED" else "NOT DETECTED"}
+            Stabilization OIS: ${if ((c?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+                ?: intArrayOf()).contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)) "SUPPORTED" else "NOT DETECTED"}
+            Zoom ratio range: ${zoomRange?.lower ?: 1f}x – ${zoomRange?.upper ?: max}x
             Camera backend: Native Camera2
             Motion Photo: companion MP4 clip
             Last Camera2 error: ${lastCameraError.ifBlank { "none recorded" }}
