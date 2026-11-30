@@ -1,0 +1,336 @@
+package com.luma.camera
+
+import android.annotation.SuppressLint
+import android.content.Context
+import android.graphics.Rect
+import android.graphics.SurfaceTexture
+import android.hardware.camera2.CameraCaptureSession
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraManager
+import android.hardware.camera2.CaptureRequest
+import android.media.ImageReader
+import android.os.Handler
+import android.os.HandlerThread
+import android.util.Size
+import android.view.Surface
+import java.io.Closeable
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Native Camera2 preview/still-capture engine used during the Luma backend migration.
+ *
+ * The UI remains on the existing stable branch until preview, still capture and video
+ * recording have all moved together. This engine owns its camera thread and never
+ * exposes CameraX types.
+ */
+class Camera2Engine(
+    context: Context,
+    private val listener: Listener
+) : Closeable {
+
+    interface Listener {
+        fun onCameraOpened(cameraId: String, characteristics: CameraCharacteristics)
+        fun onCameraError(message: String)
+        fun onJpegCaptured(bytes: ByteArray)
+    }
+
+    data class CameraOption(
+        val id: String,
+        val facing: Int,
+        val focalLengthsMm: List<Float>,
+        val physicalIds: Set<String>,
+        val maxDigitalZoom: Float,
+        val supportsVideoStabilization: Boolean
+    )
+
+    private val appContext = context.applicationContext
+    private val manager = appContext.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+    private val thread = HandlerThread("Luma-Camera2").apply { start() }
+    private val handler = Handler(thread.looper)
+    private val closed = AtomicBoolean(false)
+
+    @Volatile private var device: CameraDevice? = null
+    @Volatile private var session: CameraCaptureSession? = null
+    @Volatile private var previewSurface: Surface? = null
+    @Volatile private var imageReader: ImageReader? = null
+    @Volatile private var characteristics: CameraCharacteristics? = null
+    @Volatile private var repeatingBuilder: CaptureRequest.Builder? = null
+    @Volatile private var sensorRect: Rect? = null
+    @Volatile private var currentZoom = 1f
+    @Volatile private var torchEnabled = false
+    @Volatile private var exposureCompensation = 0
+    @Volatile private var stabilizationEnabled = false
+
+    fun availableCameras(): List<CameraOption> = manager.cameraIdList.mapNotNull { id ->
+        runCatching {
+            val c = manager.getCameraCharacteristics(id)
+            val caps = c.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+            val logical = android.os.Build.VERSION.SDK_INT >= 28 &&
+                caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
+            CameraOption(
+                id = id,
+                facing = c.get(CameraCharacteristics.LENS_FACING)
+                    ?: CameraCharacteristics.LENS_FACING_EXTERNAL,
+                focalLengthsMm = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                    ?.toList().orEmpty(),
+                physicalIds = if (logical && android.os.Build.VERSION.SDK_INT >= 28)
+                    c.physicalCameraIds.toSet() else emptySet(),
+                maxDigitalZoom = (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+                    ?: 1f).coerceAtLeast(1f),
+                supportsVideoStabilization = c.get(
+                    CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES
+                )?.contains(CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+            )
+        }.getOrNull()
+    }
+
+    @SuppressLint("MissingPermission")
+    fun open(surfaceTexture: SurfaceTexture, width: Int, height: Int, facing: Int) {
+        if (closed.get()) return
+        handler.post {
+            try {
+                closeCameraOnThread()
+                val selectedId = manager.cameraIdList.firstOrNull { id ->
+                    manager.getCameraCharacteristics(id).get(CameraCharacteristics.LENS_FACING) == facing
+                } ?: throw IllegalStateException("Requested camera facing is unavailable")
+
+                val c = manager.getCameraCharacteristics(selectedId)
+                characteristics = c
+                sensorRect = c.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                val map = c.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                    ?: throw IllegalStateException("Camera has no stream configuration map")
+                val sizes = map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+                val chosen = choosePreviewSize(sizes, width, height)
+                surfaceTexture.setDefaultBufferSize(chosen.width, chosen.height)
+                val preview = Surface(surfaceTexture)
+                previewSurface = preview
+
+                val jpegSizes = map.getOutputSizes(android.graphics.ImageFormat.JPEG)?.toList().orEmpty()
+                val jpeg = jpegSizes.maxByOrNull { it.width.toLong() * it.height } ?: Size(1920, 1080)
+                val reader = ImageReader.newInstance(jpeg.width, jpeg.height,
+                    android.graphics.ImageFormat.JPEG, 2)
+                imageReader = reader
+                reader.setOnImageAvailableListener({ source ->
+                    val image = source.acquireLatestImage() ?: return@setOnImageAvailableListener
+                    val bytes = try {
+                        val buffer = image.planes[0].buffer
+                        ByteArray(buffer.remaining()).also { buffer.get(it) }
+                    } finally {
+                        image.close()
+                    }
+                    listener.onJpegCaptured(bytes)
+                }, handler)
+
+                manager.openCamera(selectedId, object : CameraDevice.StateCallback() {
+                    override fun onOpened(camera: CameraDevice) {
+                        if (closed.get()) {
+                            camera.close()
+                            return
+                        }
+                        device = camera
+                        listener.onCameraOpened(selectedId, c)
+                        createPreviewSession(camera, preview, reader)
+                    }
+
+                    override fun onDisconnected(camera: CameraDevice) {
+                        camera.close()
+                        if (device === camera) device = null
+                        listener.onCameraError("Camera disconnected")
+                    }
+
+                    override fun onError(camera: CameraDevice, error: Int) {
+                        camera.close()
+                        if (device === camera) device = null
+                        listener.onCameraError("Camera2 error: $error")
+                    }
+                }, handler)
+            } catch (t: Throwable) {
+                listener.onCameraError(t.message ?: t.javaClass.simpleName)
+            }
+        }
+    }
+
+    private fun createPreviewSession(
+        camera: CameraDevice,
+        preview: Surface,
+        reader: ImageReader
+    ) {
+        val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW).apply {
+            addTarget(preview)
+            set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+            set(CaptureRequest.CONTROL_AF_MODE,
+                CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+            set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+        }
+        repeatingBuilder = builder
+        camera.createCaptureSession(
+            listOf(preview, reader.surface),
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(configured: CameraCaptureSession) {
+                    if (device !== camera) {
+                        configured.close()
+                        return
+                    }
+                    session = configured
+                    applyRepeatingRequest()
+                }
+
+                override fun onConfigureFailed(failed: CameraCaptureSession) {
+                    failed.close()
+                    listener.onCameraError("Camera2 session configuration failed")
+                }
+            },
+            handler
+        )
+    }
+
+    fun captureStill() {
+        handler.post {
+            val camera = device ?: return@post listener.onCameraError("Camera is not ready")
+            val activeSession = session ?: return@post listener.onCameraError("Capture session is not ready")
+            val reader = imageReader ?: return@post
+            try {
+                val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(reader.surface)
+                    set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                    set(CaptureRequest.CONTROL_AF_MODE,
+                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                    set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                    set(CaptureRequest.JPEG_ORIENTATION,
+                        characteristics?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0)
+                    applyCommonControls(this)
+                }.build()
+                activeSession.capture(request, object : CameraCaptureSession.CaptureCallback() {}, handler)
+            } catch (t: Throwable) {
+                listener.onCameraError("Still capture failed: ${t.message}")
+            }
+        }
+    }
+
+    fun setZoom(ratio: Float) {
+        currentZoom = ratio.coerceAtLeast(1f)
+        handler.post { applyRepeatingRequest() }
+    }
+
+    fun setTorch(enabled: Boolean) {
+        torchEnabled = enabled
+        handler.post { applyRepeatingRequest() }
+    }
+
+    fun setExposureCompensation(value: Int) {
+        exposureCompensation = value
+        handler.post { applyRepeatingRequest() }
+    }
+
+    fun setVideoStabilization(enabled: Boolean) {
+        stabilizationEnabled = enabled
+        handler.post { applyRepeatingRequest() }
+    }
+
+    fun focusAt(normalizedX: Float, normalizedY: Float) {
+        handler.post {
+            val camera = device ?: return@post
+            val activeSession = session ?: return@post
+            val builder = repeatingBuilder ?: return@post
+            try {
+                val rect = sensorRect ?: return@post
+                val x = (rect.left + normalizedX.coerceIn(0f, 1f) * rect.width()).toInt()
+                val y = (rect.top + normalizedY.coerceIn(0f, 1f) * rect.height()).toInt()
+                val half = min(rect.width(), rect.height()) / 12
+                val left = (x - half).coerceIn(rect.left, rect.right - 1)
+                val top = (y - half).coerceIn(rect.top, rect.bottom - 1)
+                val region = android.hardware.camera2.params.MeteringRectangle(
+                    Rect(left, top, min(left + half * 2, rect.right),
+                        min(top + half * 2, rect.bottom)),
+                    android.hardware.camera2.params.MeteringRectangle.METERING_WEIGHT_MAX
+                )
+                builder.set(CaptureRequest.CONTROL_AF_REGIONS, arrayOf(region))
+                builder.set(CaptureRequest.CONTROL_AE_REGIONS, arrayOf(region))
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_START)
+                activeSession.capture(builder.build(), null, handler)
+                builder.set(CaptureRequest.CONTROL_AF_TRIGGER, CaptureRequest.CONTROL_AF_TRIGGER_IDLE)
+                activeSession.setRepeatingRequest(builder.build(), null, handler)
+            } catch (t: Throwable) {
+                listener.onCameraError("Focus failed: ${t.message}")
+            }
+        }
+    }
+
+    private fun applyRepeatingRequest() {
+        val activeSession = session ?: return
+        val builder = repeatingBuilder ?: return
+        try {
+            applyCommonControls(builder)
+            activeSession.setRepeatingRequest(builder.build(), null, handler)
+        } catch (t: Throwable) {
+            listener.onCameraError("Preview request failed: ${t.message}")
+        }
+    }
+
+    private fun applyCommonControls(builder: CaptureRequest.Builder) {
+        val c = characteristics ?: return
+        val active = sensorRect
+        if (active != null) {
+            val maxZoom = (c.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f)
+                .coerceAtLeast(1f)
+            val zoom = currentZoom.coerceIn(1f, maxZoom)
+            val cropWidth = (active.width() / zoom).toInt()
+            val cropHeight = (active.height() / zoom).toInt()
+            val left = active.centerX() - cropWidth / 2
+            val top = active.centerY() - cropHeight / 2
+            builder.set(CaptureRequest.SCALER_CROP_REGION,
+                Rect(left, top, left + cropWidth, top + cropHeight))
+        }
+        val range = c.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+        if (range != null) {
+            builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                exposureCompensation.coerceIn(range.lower, range.upper))
+        }
+        val flashAvailable = c.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+        builder.set(CaptureRequest.FLASH_MODE,
+            if (torchEnabled && flashAvailable) CaptureRequest.FLASH_MODE_TORCH
+            else CaptureRequest.FLASH_MODE_OFF)
+        val stabModes = c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+            ?: intArrayOf()
+        builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+            if (stabilizationEnabled && stabModes.contains(
+                    CameraCharacteristics.CONTROL_VIDEO_STABILIZATION_MODE_ON
+                )) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
+            else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+    }
+
+    private fun choosePreviewSize(sizes: List<Size>, width: Int, height: Int): Size {
+        if (sizes.isEmpty()) return Size(max(width, 640), max(height, 480))
+        val targetRatio = width.toFloat() / max(1, height)
+        return sizes.filter { it.width <= 1920 && it.height <= 1920 }
+            .minByOrNull {
+                abs(it.width.toFloat() / it.height - targetRatio) * 1000f +
+                    abs(it.width - width) + abs(it.height - height)
+            } ?: sizes.minByOrNull { abs(it.width - width) + abs(it.height - height) }!!
+    }
+
+    private fun closeCameraOnThread() {
+        try { session?.stopRepeating() } catch (_: Exception) {}
+        try { session?.close() } catch (_: Exception) {}
+        session = null
+        try { device?.close() } catch (_: Exception) {}
+        device = null
+        try { imageReader?.close() } catch (_: Exception) {}
+        imageReader = null
+        try { previewSurface?.release() } catch (_: Exception) {}
+        previewSurface = null
+        repeatingBuilder = null
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        handler.post {
+            closeCameraOnThread()
+            thread.quitSafely()
+        }
+    }
+}
