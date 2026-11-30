@@ -225,15 +225,15 @@ class Camera2Engine(
                         }
                         try {
                             session = configured
-                            if (!applyRepeatingRequest {
-                                    if (device === camera && session === configured) {
-                                        listener.onPreviewReady()
-                                    }
-                                }) {
+                            if (!applyRepeatingRequest()) {
                                 runCatching { configured.close() }
                                 session = null
                                 return
                             }
+                            // The HAL accepted the repeating preview request. Do not wait for
+                            // a frame callback to unlock capture controls: some vendor Camera2
+                            // implementations deliver frames without forwarding this callback.
+                            listener.onPreviewReady()
                         } catch (t: Throwable) {
                             runCatching { configured.close() }
                             listener.onCameraError(
@@ -492,42 +492,12 @@ class Camera2Engine(
         }
     }
 
-    private fun applyRepeatingRequest(onFirstCapture: (() -> Unit)? = null): Boolean {
+    private fun applyRepeatingRequest(): Boolean {
         val activeSession = session ?: return false
         val builder = repeatingBuilder ?: return false
         return try {
             applyCommonControls(builder)
-            if (onFirstCapture == null) {
-                activeSession.setRepeatingRequest(builder.build(), null, handler)
-            } else {
-                var firstCaptureDelivered = false
-                activeSession.setRepeatingRequest(
-                    builder.build(),
-                    object : CameraCaptureSession.CaptureCallback() {
-                        override fun onCaptureCompleted(
-                            session: CameraCaptureSession,
-                            request: CaptureRequest,
-                            result: android.hardware.camera2.TotalCaptureResult
-                        ) {
-                            if (!firstCaptureDelivered) {
-                                firstCaptureDelivered = true
-                                onFirstCapture()
-                            }
-                        }
-
-                        override fun onCaptureFailed(
-                            session: CameraCaptureSession,
-                            request: CaptureRequest,
-                            failure: android.hardware.camera2.CaptureFailure
-                        ) {
-                            listener.onCameraError(
-                                "Preview capture failed: reason=${failure.reason}"
-                            )
-                        }
-                    },
-                    handler
-                )
-            }
+            activeSession.setRepeatingRequest(builder.build(), null, handler)
             true
         } catch (t: Throwable) {
             listener.onCameraError(
