@@ -10,10 +10,12 @@ import android.graphics.Canvas as AndroidCanvas
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.Paint
+import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.os.Build
 import android.os.Bundle
+import android.view.TextureView
 import android.provider.MediaStore
 
 import androidx.activity.ComponentActivity
@@ -21,24 +23,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 
-import androidx.camera.camera2.interop.Camera2CameraInfo
-import androidx.camera.camera2.interop.ExperimentalCamera2Interop
-import androidx.camera.core.Camera
-import androidx.camera.core.CameraSelector
-import androidx.camera.core.FocusMeteringAction
-import androidx.camera.core.ImageCapture
-import androidx.camera.core.ImageCaptureException
-import androidx.camera.core.Preview
-import androidx.camera.lifecycle.ProcessCameraProvider
-import androidx.camera.video.FallbackStrategy
-import androidx.camera.video.MediaStoreOutputOptions
-import androidx.camera.video.Quality
-import androidx.camera.video.QualitySelector
-import androidx.camera.video.Recorder
-import androidx.camera.video.Recording
-import androidx.camera.video.VideoCapture
-import androidx.camera.video.VideoRecordEvent
-import androidx.camera.view.PreviewView
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -103,8 +87,6 @@ import androidx.compose.ui.viewinterop.AndroidView
 
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
-import androidx.lifecycle.Observer
-import androidx.lifecycle.compose.LocalLifecycleOwner
 
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -112,7 +94,6 @@ import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
-import java.util.concurrent.TimeUnit
 
 import org.json.JSONObject
 import kotlin.math.abs
@@ -204,94 +185,6 @@ private enum class PhotoFilter(val title: String, val matrix: FloatArray) {
 
 /** Satu lensa fisik belakang. factor = zoom relatif terhadap kamera utama (1x). */
 private data class LensInfo(val id: String, val factor: Float, val maxZoom: Float)
-
-@OptIn(ExperimentalCamera2Interop::class)
-private fun buildSelector(facing: Int, lensId: String?): CameraSelector {
-    val b = CameraSelector.Builder().requireLensFacing(facing)
-    if (lensId != null && facing == CameraSelector.LENS_FACING_BACK) {
-        b.addCameraFilter { infos ->
-            infos.filter {
-                try {
-                    Camera2CameraInfo.from(it).cameraId == lensId
-                } catch (_: Exception) {
-                    false
-                }
-            }
-        }
-    }
-    return b.build()
-}
-
-/**
- * Mendeteksi lensa belakang terpisah (ultrawide / telephoto) lewat Camera2 interop.
- * Jika kamera utama adalah "logical multi-camera", HAL perangkat sudah mengurus
- * perpindahan lensa lewat zoom ratio, jadi fungsi ini mengembalikan list kosong.
- */
-@OptIn(ExperimentalCamera2Interop::class)
-private fun detectBackLenses(provider: ProcessCameraProvider): List<LensInfo> {
-    class Raw(val id: String, val eq: Float, val mp: Float, val maxZoom: Float, val logical: Boolean)
-
-    val infos = provider.availableCameraInfos
-    val raws = infos.mapNotNull { info ->
-        try {
-            val c2 = Camera2CameraInfo.from(info)
-            if (c2.getCameraCharacteristic(CameraCharacteristics.LENS_FACING) !=
-                CameraCharacteristics.LENS_FACING_BACK
-            ) return@mapNotNull null
-            val focal = c2.getCameraCharacteristic(
-                CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS
-            )?.firstOrNull() ?: return@mapNotNull null
-            val size = c2.getCameraCharacteristic(
-                CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE
-            ) ?: return@mapNotNull null
-            val px = c2.getCameraCharacteristic(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
-            val mp = if (px != null) px.width * px.height / 1_000_000f else 0f
-            val logical = Build.VERSION.SDK_INT >= 28 &&
-                c2.getCameraCharacteristic(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
-                    ?.contains(CameraMetadata.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true
-            val diag = Math.hypot(size.width.toDouble(), size.height.toDouble()).toFloat()
-            Raw(c2.cameraId, focal * 43.27f / diag, mp, info.zoomState.value?.maxZoomRatio ?: 1f, logical)
-        } catch (_: Exception) {
-            null
-        }
-    }
-    if (raws.isEmpty()) return emptyList()
-
-    val mainId = try {
-        Camera2CameraInfo.from(CameraSelector.DEFAULT_BACK_CAMERA.filter(infos).first()).cameraId
-    } catch (_: Exception) {
-        null
-    }
-    // Gunakan kamera fisik bila OEM mengekspos logical camera sekaligus physical IDs.
-    // Jika hanya logical camera yang tersedia, biarkan HAL mengatur perpindahan lensanya.
-    val physicalRaws = raws.filter { !it.logical }
-    if (physicalRaws.isEmpty()) return emptyList()
-    val main = physicalRaws.firstOrNull { it.id == mainId }
-        ?: physicalRaws.minByOrNull { abs(it.eq - 26f) }
-        ?: return emptyList()
-
-    val result = mutableListOf(LensInfo(main.id, 1f, main.maxZoom))
-    physicalRaws.filter { it.id != main.id }.forEach { r ->
-        val f = r.eq / main.eq
-        val snapped = when {
-            f < .85f -> Math.round(f * 10f) / 10f
-            f > 1.4f -> Math.round(f * 2f) / 2f
-            else -> return@forEach
-        }
-        if (result.none { abs(it.factor - snapped) < .15f }) {
-            result.add(LensInfo(r.id, snapped, r.maxZoom))
-        }
-    }
-    return result.sortedBy { it.factor }
-}
-
-/** Pilih lensa untuk zoom z, dengan hysteresis supaya tidak bolak-balik di batas. */
-private fun pickLens(lenses: List<LensInfo>, z: Float, cur: LensInfo): LensInfo {
-    var best = lenses.first()
-    for (l in lenses) if (z >= l.factor - .001f) best = l
-    if (best.factor < cur.factor && z > cur.factor - .08f) return cur
-    return best
-}
 
 private data class LumaConfig(
     val name: String = "LUMA Natural",
@@ -425,7 +318,6 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun LumaCameraApp() {
     val context = LocalContext.current
-    val lifecycle = LocalLifecycleOwner.current
     val executor = remember { ContextCompat.getMainExecutor(context) }
     val prefs = remember { context.getSharedPreferences("luma_settings", 0) }
     val scope = rememberCoroutineScope()
@@ -491,12 +383,15 @@ private fun LumaCameraApp() {
         ) == PackageManager.PERMISSION_GRANTED
     }
 
-    var facing by remember { mutableIntStateOf(CameraSelector.LENS_FACING_BACK) }
+    var facing by remember { mutableIntStateOf(CameraCharacteristics.LENS_FACING_BACK) }
     var mode by remember { mutableStateOf(ShootMode.PHOTO) }
-    var camera by remember { mutableStateOf<Camera?>(null) }
-    var capture by remember { mutableStateOf<ImageCapture?>(null) }
-    var videoCapture by remember { mutableStateOf<VideoCapture<Recorder>?>(null) }
-    var recording by remember { mutableStateOf<Recording?>(null) }
+    var camera2Engine by remember { mutableStateOf<Camera2Engine?>(null) }
+    var camera2Ready by remember { mutableStateOf(false) }
+    var camera2Characteristics by remember { mutableStateOf<CameraCharacteristics?>(null) }
+    var previewTexture by remember { mutableStateOf<SurfaceTexture?>(null) }
+    var previewWidth by remember { mutableIntStateOf(0) }
+    var previewHeight by remember { mutableIntStateOf(0) }
+    var recordingIsCompanion by remember { mutableStateOf(false) }
     var isRecording by remember { mutableStateOf(false) }
     var videoStabilization by remember { mutableStateOf(prefs.getBoolean("video_stabilization", true)) }
     var videoStabilizationSupported by remember { mutableStateOf(false) }
@@ -537,24 +432,30 @@ private fun LumaCameraApp() {
     var snapshot by remember { mutableStateOf<Bitmap?>(null) }
     var snapshotShow by remember { mutableStateOf(false) }
 
-    val previewView = remember {
-        PreviewView(context).apply {
-            implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-            scaleType = PreviewView.ScaleType.FILL_CENTER
+    val textureView = remember {
+        TextureView(context).apply {
+            isOpaque = true
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                    previewTexture = surface; previewWidth = width; previewHeight = height
+                }
+                override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                    previewTexture = surface; previewWidth = width; previewHeight = height
+                }
+                override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                    previewTexture = null; previewWidth = 0; previewHeight = 0; return true
+                }
+                override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+            }
         }
     }
-
-    val camZoomState = camera?.cameraInfo?.zoomState?.value
-    val minZoom = camZoomState?.minZoomRatio ?: 1f
-    val maxZoom = camZoomState?.maxZoomRatio ?: 1f
-
-    val multiLens = facing == CameraSelector.LENS_FACING_BACK && backLenses.size >= 2
-    val mainLens = backLenses.minByOrNull { abs(it.factor - 1f) }
-    val currentLens = backLenses.firstOrNull { it.id == currentLensId } ?: mainLens
-    val userMin = if (multiLens) backLenses.first().factor else minZoom
-    val userMax = if (multiLens) {
-        backLenses.maxOf { it.factor * it.maxZoom }.coerceAtMost(20f)
-    } else maxZoom
+    val minZoom = 1f
+    val maxZoom = (camera2Characteristics?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtLeast(1f)
+    val multiLens = false
+    val mainLens: LensInfo? = null
+    val currentLens: LensInfo? = null
+    val userMin = minZoom
+    val userMax = maxZoom
 
     val animZoom by animateFloatAsState(
         targetValue = zoom.coerceIn(userMin, userMax.coerceAtLeast(userMin)),
@@ -648,20 +549,13 @@ private fun LumaCameraApp() {
     }
 
     fun setTorch(enabled: Boolean) {
-        val active = camera ?: return
-        if (!active.cameraInfo.hasFlashUnit() || facing != CameraSelector.LENS_FACING_BACK) {
-            torch = false
-            status = tr("FLASH TIDAK DIDUKUNG", "TORCH NOT SUPPORTED")
-            return
+        val engine = camera2Engine
+        if (engine == null || camera2Characteristics?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) != true ||
+            facing != CameraCharacteristics.LENS_FACING_BACK) {
+            torch = false; status = tr("FLASH TIDAK DIDUKUNG", "TORCH NOT SUPPORTED"); return
         }
-        try {
-            active.cameraControl.enableTorch(enabled)
-            torch = enabled
-            status = if (enabled) "TORCH ON" else ""
-        } catch (_: Exception) {
-            torch = false
-            status = tr("FLASH GAGAL", "TORCH FAILED")
-        }
+        engine.setTorch(enabled); torch = enabled
+        status = if (enabled) "TORCH ON" else ""
     }
 
     fun cyclePhotoFlash() {
@@ -670,226 +564,52 @@ private fun LumaCameraApp() {
             FlashMode.AUTO -> FlashMode.ON
             FlashMode.ON -> FlashMode.OFF
         }
-        capture?.flashMode = when (flashMode) {
-            FlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
-            FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
-            FlashMode.ON -> ImageCapture.FLASH_MODE_ON
-        }
+        camera2Engine?.setPhotoFlashMode(when (flashMode) {
+            FlashMode.OFF -> 0
+            FlashMode.AUTO -> 1
+            FlashMode.ON -> 2
+        })
         status = "FLASH ${flashMode.label}"
     }
 
     fun onFlashClick() {
         if (mode == ShootMode.VIDEO) setTorch(!torch)
-        else if (facing == CameraSelector.LENS_FACING_BACK) cyclePhotoFlash()
+        else if (facing == CameraCharacteristics.LENS_FACING_BACK) cyclePhotoFlash()
         else status = "FRONT CAMERA: SCREEN FLASH NOT CONFIGURED"
     }
 
     fun focusAt(x: Float, y: Float, lock: Boolean) {
-        val active = camera ?: return
-        try {
-            val point = previewView.meteringPointFactory.createPoint(x, y)
-            val action = FocusMeteringAction.Builder(point)
-                .addPoint(point, FocusMeteringAction.FLAG_AF)
-                .addPoint(point, FocusMeteringAction.FLAG_AE)
-                .apply {
-                    if (lock) disableAutoCancel()
-                    else setAutoCancelDuration(3, TimeUnit.SECONDS)
-                }
-                .build()
-            val future = active.cameraControl.startFocusAndMetering(action)
-            future.addListener({
-                status = try {
-                    if (future.get().isFocusSuccessful) "FOCUS OK" else "FOCUS NOT CONFIRMED"
-                } catch (_: Exception) {
-                    "FOCUS UNAVAILABLE"
-                }
-            }, executor)
-            focusLocked = lock
-            lastFocusPoint = x to y
-        } catch (_: Exception) {
-            status = "FOCUS UNAVAILABLE"
-        }
+        if (!camera2Ready) return
+        camera2Engine?.focusAt(x.coerceIn(0f, 1f), y.coerceIn(0f, 1f))
+        focusLocked = lock; lastFocusPoint = x to y; status = "FOCUS SET"
     }
 
-    fun bindCamera() {
-        val future = ProcessCameraProvider.getInstance(context)
-        future.addListener({
-            val multi = facing == CameraSelector.LENS_FACING_BACK && backLenses.size >= 2
-            val lens = if (multi) {
-                backLenses.firstOrNull { it.id == currentLensId }
-                    ?: backLenses.minByOrNull { abs(it.factor - 1f) }
-            } else null
-            try {
-                val provider = future.get()
-                val selector = buildSelector(facing, lens?.id)
-
-                val preview = Preview.Builder().build().also {
-                    it.setSurfaceProvider(previewView.surfaceProvider)
-                }
-
-                val image = ImageCapture.Builder()
-                    .setCaptureMode(ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY)
-                    .setTargetAspectRatio(
-                        if (ratio == "9:16") androidx.camera.core.AspectRatio.RATIO_16_9
-                        else androidx.camera.core.AspectRatio.RATIO_4_3
-                    )
-                    .setFlashMode(
-                        when (flashMode) {
-                            FlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
-                            FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
-                            FlashMode.ON -> ImageCapture.FLASH_MODE_ON
-                        }
-                    )
-                    .build()
-
-                val targetQuality = if (quality == "720p") Quality.HD else Quality.FHD
-                val recorder = Recorder.Builder()
-                    .setQualitySelector(
-                        QualitySelector.from(
-                            targetQuality,
-                            FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
-                        )
-                    )
-                    .build()
-                val stabilizationAvailable = try {
-                    val selectedInfo = selector.filter(provider.availableCameraInfos).firstOrNull()
-                    selectedInfo?.let { info ->
-                        Camera2CameraInfo.from(info)
-                            .getCameraCharacteristic(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
-                            ?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
-                    } ?: false
-                } catch (_: Exception) {
-                    false
-                }
-                videoStabilizationSupported = stabilizationAvailable
-                val video = VideoCapture.Builder(recorder)
-                    .setVideoStabilizationEnabled(videoStabilization && stabilizationAvailable)
-                    .build()
-
-                provider.unbindAll()
-
-                // Setelah snapshot dipasang, tunggu stream baru lalu pudarkan snapshot.
-                if (snapshotShow) {
-                    var sawIdle = false
-                    previewView.previewStreamState.observe(lifecycle, object : Observer<PreviewView.StreamState> {
-                        override fun onChanged(value: PreviewView.StreamState) {
-                            if (value == PreviewView.StreamState.IDLE) sawIdle = true
-                            if (value == PreviewView.StreamState.STREAMING && sawIdle) {
-                                snapshotShow = false
-                                switching = false
-                                previewView.previewStreamState.removeObserver(this)
-                            }
-                        }
-                    })
-                }
-
-                val bound = provider.bindToLifecycle(lifecycle, selector, preview, image, video)
-
-                camera = bound
-                capture = image
-                videoCapture = video
-
-                val zs = bound.cameraInfo.zoomState.value
-                val minZ = zs?.minZoomRatio ?: 1f
-                val maxZ = zs?.maxZoomRatio ?: 1f
-                val camZoom = if (lens != null) animZoom / lens.factor else animZoom
-                bound.cameraControl.setZoomRatio(camZoom.coerceIn(minZ, maxZ))
-
-                torch = false
-                bound.cameraControl.enableTorch(false)
-                exposure = 0
-                focusLocked = false
-                status = if (videoStabilization && !stabilizationAvailable) "STABILIZER TIDAK DIDUKUNG" else ""
-                if (!snapshotShow) switching = false
-            } catch (e: Exception) {
-                camera = null
-                capture = null
-                videoCapture = null
-                switching = false
-                snapshotShow = false
-                if (multi) {
-                    // lensa terpisah tidak bisa dibuka (dibatasi OEM) → kembali ke kamera utama saja
-                    backLenses = emptyList()
-                    currentLensId = null
-                    status = tr("LENSA LAIN TIDAK BISA DIBUKA", "OTHER LENS UNAVAILABLE")
-                } else {
-                    status = "CAMERA ERROR: ${e.javaClass.simpleName}"
-                }
-            }
-        }, executor)
+    LaunchedEffect(animZoom, isRecording, camera2Engine, camera2Ready) {
+        if (camera2Ready && !isRecording) camera2Engine?.setZoom(animZoom.coerceIn(minZoom, maxZoom))
     }
-
-    // Deteksi lensa sekali setelah izin kamera diberikan
-    LaunchedEffect(granted) {
-        if (granted) {
-            val f = ProcessCameraProvider.getInstance(context)
-            f.addListener({
-                val found = try {
-                    detectBackLenses(f.get())
-                } catch (_: Exception) {
-                    emptyList()
-                }
-                backLenses = found
-                if (found.size >= 2) {
-                    currentLensId = found.minByOrNull { abs(it.factor - 1f) }?.id
-                }
-                lensesDetected = true
-            }, executor)
-        }
+    LaunchedEffect(videoStabilization, camera2Engine, camera2Ready) {
+        if (camera2Ready) camera2Engine?.setVideoStabilization(videoStabilization)
     }
-
-    LaunchedEffect(granted, lensesDetected, facing, ratio, quality, currentLensId, backLenses.size, videoStabilization) {
-        if (granted && lensesDetected && !isRecording) bindCamera()
-    }
-
-    // Terapkan zoom + pindah lensa otomatis saat zoom melewati batas lensa
-    LaunchedEffect(animZoom, multiLens, isRecording, camera) {
-        if (!multiLens) {
-            camera?.cameraControl?.setZoomRatio(animZoom.coerceIn(minZoom, maxZoom))
-            return@LaunchedEffect
-        }
-        val cur = currentLens ?: return@LaunchedEffect
-        if (switching) return@LaunchedEffect
-        if (!isRecording) {
-            val want = pickLens(backLenses, animZoom, cur)
-            if (want.id != cur.id) {
-                switching = true
-                snapshot = try {
-                    previewView.bitmap
-                } catch (_: Exception) {
-                    null
-                }
-                snapshotShow = snapshot != null
-                currentLensId = want.id
-                return@LaunchedEffect
-            }
-        }
-        camera?.cameraControl?.setZoomRatio((animZoom / cur.factor).coerceIn(minZoom, maxZoom))
-    }
-
-    LaunchedEffect(granted) {
-        if (granted) refreshLatestMedia()
-    }
+    LaunchedEffect(granted) { if (granted) refreshLatestMedia() }
 
     fun scanDiagnostics(): String {
-        val z = camera?.cameraInfo?.zoomState?.value
-        val lensText = if (backLenses.size >= 2) {
-            backLenses.joinToString { "${zl(it.factor)}x (id ${it.id})" }
-        } else {
-            "tidak ada lensa terpisah (satu kamera, atau logical multi-camera yang diatur sistem)"
-        }
+        val c = camera2Characteristics
+        val max = c?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
+        val logical = Build.VERSION.SDK_INT >= 28 &&
+            c?.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+                ?.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA) == true
         return """
             LUMA DEVICE CHECK
             Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})
             Model: ${Build.MANUFACTURER} ${Build.MODEL}
-            CameraX zoom: ${z?.minZoomRatio ?: "-"}x – ${z?.maxZoomRatio ?: "-"}x
-            Lensa belakang: $lensText
-            Torch: ${if (camera?.cameraInfo?.hasFlashUnit() == true) "AVAILABLE" else "NOT DETECTED"}
+            Camera2 zoom: 1.0x – ${max}x
+            Lensa belakang: ${if (logical) "logical multi-camera (HAL lens switching)" else "kamera aktif Camera2"}
+            Torch: ${if (c?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) "AVAILABLE" else "NOT DETECTED"}
             Photo flash: ${flashMode.label}
             Video quality: $quality
-            FPS: 30 (Recorder default; perangkat dapat membatasi encoder)
-            Front camera: depends on device CameraX/HAL compatibility
-            Motion Photo: companion MP4 only, not a single Motion Photo file
+            Stabilization: ${if (videoStabilizationSupported) "SUPPORTED" else "NOT DETECTED"}
+            Camera backend: Native Camera2
+            Motion Photo: companion MP4 clip
         """.trimIndent()
     }
 
@@ -947,65 +667,89 @@ private fun LumaCameraApp() {
         }
     }
 
-    fun doCapture() {
-        val image = capture ?: run {
-            status = "CAMERA NOT READY"
-            return
-        }
-        shutterFlash = true
-        val temp = File(context.cacheDir, "luma_${stamp()}.jpg")
-        val output = ImageCapture.OutputFileOptions.Builder(temp).build()
-
-        image.takePicture(output, executor, object : ImageCapture.OnImageSavedCallback {
-            override fun onImageSaved(result: ImageCapture.OutputFileResults) {
-                saveFilteredPhoto(temp)
-                if (livePhotoClip && !isRecording) {
-                    startCompanionClip(
-                        context, videoCapture, executor, audioGranted,
-                        { rec ->
-                            recording = rec
-                            isRecording = true
-                        },
-                        {
-                            recording = null
-                            isRecording = false
-                            status = "PHOTO + MP4 CLIP SAVED"
-                        }
-                    )
-                }
+    fun publishCamera2Video(file: File, companion: Boolean): android.net.Uri? {
+        return try {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, if (companion) "LUMA_CLIP_${stamp()}.mp4" else "LUMA_${stamp()}.mp4")
+                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
+                put(MediaStore.Video.Media.RELATIVE_PATH, if (companion) "Movies/LumaCamera/Clips" else "Movies/LumaCamera")
+                if (Build.VERSION.SDK_INT >= 29) put(MediaStore.MediaColumns.IS_PENDING, 1)
             }
+            val uri = context.contentResolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("MediaStore insert failed")
+            try {
+                context.contentResolver.openOutputStream(uri)?.use { out ->
+                    file.inputStream().use { input -> input.copyTo(out) }
+                } ?: error("Cannot open video output")
+                if (Build.VERSION.SDK_INT >= 29) context.contentResolver.update(uri,
+                    ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+                file.delete()
+                if (!companion) { lastMediaUri = uri; lastMediaIsVideo = true; lastPhoto = loadThumb(uri, true) ?: lastPhoto }
+                uri
+            } catch (t: Throwable) { context.contentResolver.delete(uri, null, null); throw t }
+        } catch (t: Throwable) { status = "VIDEO SAVE FAILED: ${t.message ?: "storage error"}"; null }
+    }
 
-            override fun onError(exception: ImageCaptureException) {
-                temp.delete()
-                status = "${tr("FOTO GAGAL", "PHOTO FAILED")}: ${exception.imageCaptureError}"
+    fun startCamera2Recording(companion: Boolean = false) {
+        val engine = camera2Engine
+        if (engine == null || !camera2Ready) { status = "CAMERA NOT READY"; return }
+        recordingIsCompanion = companion
+        engine.startRecording(File(context.cacheDir, "luma_${stamp()}.mp4"), audioGranted)
+        if (companion) android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            if (isRecording && recordingIsCompanion) camera2Engine?.stopRecording()
+        }, 2500L)
+    }
+
+    DisposableEffect(context) {
+        val engine = Camera2Engine(context, object : Camera2Engine.Listener {
+            override fun onCameraOpened(cameraId: String, characteristics: CameraCharacteristics) {
+                camera2Characteristics = characteristics
+                camera2Ready = true
+                videoStabilizationSupported = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
+                    ?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
+                camera2Engine?.setZoom(zoom.coerceIn(1f,
+                    (characteristics.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtLeast(1f)))
+                camera2Engine?.setVideoStabilization(videoStabilization)
+                camera2Engine?.setPhotoFlashMode(when (flashMode) { FlashMode.OFF -> 0; FlashMode.AUTO -> 1; FlashMode.ON -> 2 })
+            }
+            override fun onCameraError(message: String) { camera2Ready = false; status = "CAMERA ERROR: $message" }
+            override fun onJpegCaptured(bytes: ByteArray) {
+                val temp = File(context.cacheDir, "luma_${stamp()}.jpg")
+                try { temp.writeBytes(bytes); saveFilteredPhoto(temp); if (livePhotoClip && !isRecording) startCamera2Recording(true) }
+                catch (t: Throwable) { temp.delete(); status = "PHOTO FAILED: ${t.message ?: "capture error"}" }
+            }
+            override fun onVideoRecordingStarted(output: File) {
+                isRecording = true; status = if (recordingIsCompanion) "SAVING LIVE CLIP..." else "RECORDING"
+            }
+            override fun onVideoRecordingFinished(output: File?, error: String?) {
+                isRecording = false
+                if (torch) { torch = false; camera2Engine?.setTorch(false) }
+                val companion = recordingIsCompanion
+                if (error != null || output == null) { status = "VIDEO FAILED: ${error ?: "no output"}"; output?.delete() }
+                else if (publishCamera2Video(output, companion) != null) status = if (companion) "PHOTO + MP4 CLIP SAVED" else "VIDEO SAVED"
+                recordingIsCompanion = false
             }
         })
+        camera2Engine = engine
+        onDispose { camera2Ready = false; camera2Engine = null; engine.close() }
+    }
+
+    LaunchedEffect(granted, facing, previewTexture, previewWidth, previewHeight, camera2Engine) {
+        val engine = camera2Engine; val surface = previewTexture
+        if (granted && engine != null && surface != null && previewWidth > 0 && previewHeight > 0) {
+            camera2Ready = false; engine.open(surface, previewWidth, previewHeight, facing)
+        }
+    }
+
+    fun doCapture() {
+        if (!camera2Ready || camera2Engine == null) { status = "CAMERA NOT READY"; return }
+        shutterFlash = true
+        camera2Engine?.captureStill()
     }
 
     fun onShutter() {
         if (mode == ShootMode.VIDEO) {
-            if (isRecording) {
-                recording?.stop()
-            } else {
-                startVideo(
-                    context, videoCapture, executor, audioGranted,
-                    { rec ->
-                        recording = rec
-                        isRecording = true
-                    },
-                    { result, uri ->
-                        recording = null
-                        isRecording = false
-                        if (torch) setTorch(false)
-                        status = result
-                        if (uri != null) {
-                            lastMediaUri = uri
-                            lastMediaIsVideo = true
-                            lastPhoto = loadThumb(uri, true) ?: lastPhoto
-                        }
-                    }
-                )
-            }
+            if (isRecording) camera2Engine?.stopRecording() else startCamera2Recording()
         } else {
             if (timerJob != null) {
                 timerJob?.cancel()
@@ -1128,9 +872,9 @@ private fun LumaCameraApp() {
                         // lapisan kamera (ini yang di-blur saat panel terbuka)
                         Box(Modifier.fillMaxSize().blur(blurR)) {
                             AndroidView(
-                                factory = { previewView },
+                                factory = { textureView },
                                 modifier = Modifier.fillMaxSize()
-                                    .pointerInput(camera, userMin, userMax) {
+                                    .pointerInput(camera2Ready, userMin, userMax) {
                                         detectTransformGestures { _, _, zoomChange, _ ->
                                             if (zoomChange != 1f) {
                                                 zoomByTap = false
@@ -1138,7 +882,7 @@ private fun LumaCameraApp() {
                                             }
                                         }
                                     }
-                                    .pointerInput(camera, menuOpen, focusLocked) {
+                                    .pointerInput(camera2Ready, menuOpen, focusLocked) {
                                         awaitEachGesture {
                                             val down = awaitFirstDown(
                                                 requireUnconsumed = false,
@@ -1152,7 +896,8 @@ private fun LumaCameraApp() {
                                             ) {
                                                 if (menuOpen) menuOpen = false
                                                 else if (!focusLocked) {
-                                                    focusAt(up.position.x, up.position.y, false)
+                                                    focusAt(up.position.x / size.width.coerceAtLeast(1f),
+                                                        up.position.y / size.height.coerceAtLeast(1f), false)
                                                 }
                                             }
                                         }
@@ -1541,13 +1286,8 @@ private fun LumaCameraApp() {
                                             setTorch(false)
                                             zoomByTap = false
                                             zoom = 1f
-                                            if (facing == CameraSelector.LENS_FACING_BACK) {
-                                                currentLensId = null
-                                                facing = CameraSelector.LENS_FACING_FRONT
-                                            } else {
-                                                currentLensId = mainLens?.id
-                                                facing = CameraSelector.LENS_FACING_BACK
-                                            }
+                                            if (facing == CameraCharacteristics.LENS_FACING_BACK) facing = CameraCharacteristics.LENS_FACING_FRONT
+                                            else facing = CameraCharacteristics.LENS_FACING_BACK
                                         }
                                     }
                                     .liquidGlass(CircleShape),
@@ -1668,7 +1408,7 @@ private fun LumaCameraApp() {
 
                                         when (page) {
                                             "exposure" -> {
-                                                val range = camera?.cameraInfo?.exposureState?.exposureCompensationRange
+                                                val range = camera2Characteristics?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
                                                 val low = (range?.lower ?: -4).toFloat()
                                                 val high = (range?.upper ?: 4).toFloat()
                                                 Text(
@@ -1679,7 +1419,7 @@ private fun LumaCameraApp() {
                                                     value = exposure.toFloat().coerceIn(low, high),
                                                     onValueChange = {
                                                         exposure = it.toInt()
-                                                        camera?.cameraControl?.setExposureCompensationIndex(exposure)
+                                                        camera2Engine?.setExposureCompensation(exposure)
                                                     },
                                                     valueRange = low..high,
                                                     enabled = low < high,
@@ -2003,108 +1743,5 @@ private fun LanguagePicker(language: String, onChange: (String) -> Unit) {
             onClick = { onChange("en") },
             label = { Text("🇬🇧 English") }
         )
-    }
-}
-
-private fun videoErrorName(code: Int): String = when (code) {
-    VideoRecordEvent.Finalize.ERROR_UNKNOWN -> "UNKNOWN"
-    VideoRecordEvent.Finalize.ERROR_FILE_SIZE_LIMIT_REACHED -> "FILE_SIZE_LIMIT"
-    VideoRecordEvent.Finalize.ERROR_INSUFFICIENT_STORAGE -> "STORAGE_PENUH"
-    VideoRecordEvent.Finalize.ERROR_SOURCE_INACTIVE -> "SOURCE_INACTIVE"
-    VideoRecordEvent.Finalize.ERROR_INVALID_OUTPUT_OPTIONS -> "OUTPUT_OPTIONS"
-    VideoRecordEvent.Finalize.ERROR_ENCODING_FAILED -> "ENCODING_FAILED"
-    VideoRecordEvent.Finalize.ERROR_RECORDER_ERROR -> "RECORDER_ERROR"
-    VideoRecordEvent.Finalize.ERROR_NO_VALID_DATA -> "NO_VALID_DATA"
-    else -> "KODE_LAIN"
-}
-
-private fun startVideo(
-    context: Context,
-    vc: VideoCapture<Recorder>?,
-    executor: java.util.concurrent.Executor,
-    audio: Boolean,
-    onStart: (Recording) -> Unit,
-    onFinish: (String, android.net.Uri?) -> Unit
-) {
-    val video = vc ?: run {
-        onFinish("VIDEO CAPTURE UNAVAILABLE", null)
-        return
-    }
-
-    val values = ContentValues().apply {
-        put(MediaStore.MediaColumns.DISPLAY_NAME, "LUMA_${stamp()}.mp4")
-        put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-        put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/LumaCamera")
-    }
-
-    val output = MediaStoreOutputOptions.Builder(
-        context.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-    ).setContentValues(values).build()
-
-    try {
-        var pending = video.output.prepareRecording(context, output)
-        if (audio) pending = pending.withAudioEnabled()
-
-        val rec = pending.start(executor) { event ->
-            if (event is VideoRecordEvent.Finalize) {
-                if (event.hasError()) {
-                    onFinish("VIDEO FAILED: ${videoErrorName(event.error)} (${event.error})", null)
-                } else {
-                    val uri = event.outputResults.outputUri
-                    val size = try {
-                        context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
-                    } catch (_: Exception) {
-                        -1L
-                    }
-                    onFinish(
-                        if (size > 0) "VIDEO SAVED · ${String.format(Locale.US, "%.1f", size / 1048576f)} MB"
-                        else "VIDEO SAVED (ukuran tidak terbaca)",
-                        uri
-                    )
-                }
-            }
-        }
-        onStart(rec)
-    } catch (e: Exception) {
-        onFinish("VIDEO FAILED: ${e.javaClass.simpleName}", null)
-    }
-}
-
-private fun startCompanionClip(
-    context: Context,
-    vc: VideoCapture<Recorder>?,
-    executor: java.util.concurrent.Executor,
-    audio: Boolean,
-    onStart: (Recording) -> Unit,
-    onFinish: () -> Unit
-) {
-    val video = vc ?: run {
-        onFinish()
-        return
-    }
-
-    val values = ContentValues().apply {
-        put(MediaStore.MediaColumns.DISPLAY_NAME, "LUMA_CLIP_${stamp()}.mp4")
-        put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-        put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/LumaCamera/Clips")
-    }
-
-    val output = MediaStoreOutputOptions.Builder(
-        context.contentResolver, MediaStore.Video.Media.EXTERNAL_CONTENT_URI
-    ).setContentValues(values).build()
-
-    try {
-        var pending = video.output.prepareRecording(context, output)
-        if (audio) pending = pending.withAudioEnabled()
-
-        val rec = pending.start(executor) { event ->
-            if (event is VideoRecordEvent.Finalize) onFinish()
-        }
-        onStart(rec)
-
-        android.os.Handler(android.os.Looper.getMainLooper())
-            .postDelayed({ rec.stop() }, 2500L)
-    } catch (_: Exception) {
-        onFinish()
     }
 }
