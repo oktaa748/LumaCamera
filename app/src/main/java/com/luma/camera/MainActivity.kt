@@ -262,13 +262,16 @@ private fun detectBackLenses(provider: ProcessCameraProvider): List<LensInfo> {
     } catch (_: Exception) {
         null
     }
-    val main = raws.firstOrNull { it.id == mainId }
-        ?: raws.minByOrNull { abs(it.eq - 26f) }
+    // Gunakan kamera fisik bila OEM mengekspos logical camera sekaligus physical IDs.
+    // Jika hanya logical camera yang tersedia, biarkan HAL mengatur perpindahan lensanya.
+    val physicalRaws = raws.filter { !it.logical }
+    if (physicalRaws.isEmpty()) return emptyList()
+    val main = physicalRaws.firstOrNull { it.id == mainId }
+        ?: physicalRaws.minByOrNull { abs(it.eq - 26f) }
         ?: return emptyList()
-    if (main.logical) return emptyList()
 
     val result = mutableListOf(LensInfo(main.id, 1f, main.maxZoom))
-    raws.filter { it.id != main.id && it.mp >= 5f && !it.logical }.forEach { r ->
+    physicalRaws.filter { it.id != main.id }.forEach { r ->
         val f = r.eq / main.eq
         val snapped = when {
             f < .85f -> Math.round(f * 10f) / 10f
