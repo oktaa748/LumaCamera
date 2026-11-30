@@ -199,6 +199,12 @@ class Camera2Engine(
         )
     }
 
+    /** Release camera hardware while keeping the engine thread reusable for resume. */
+    fun pauseCamera() {
+        if (recording) stopRecording()
+        handler.post { closeCameraOnThread() }
+    }
+
     fun captureStill() {
         handler.post {
             val camera = device ?: return@post listener.onCameraError("Camera is not ready")
