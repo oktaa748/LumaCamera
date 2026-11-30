@@ -535,7 +535,8 @@ class Camera2Engine(
                 )) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
             else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
         val opticalModes = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
-        if (!opticalModes.isNullOrEmpty()) {
+            ?: intArrayOf()
+        if (opticalModes.isNotEmpty()) {
             builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
                 if (stabilizationEnabled && opticalModes.contains(
                         CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
