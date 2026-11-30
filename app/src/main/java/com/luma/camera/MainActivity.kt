@@ -449,8 +449,13 @@ private fun LumaCameraApp() {
             }
         }
     }
-    val minZoom = 1f
-    val maxZoom = (camera2Characteristics?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f).coerceAtLeast(1f)
+    val zoomRange = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        camera2Characteristics?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+    } else null
+    val minZoom = (zoomRange?.lower ?: 1f).coerceAtLeast(.5f)
+    val maxZoom = (zoomRange?.upper
+        ?: camera2Characteristics?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+        ?: 1f).coerceAtLeast(1f)
     val multiLens = false
     val mainLens: LensInfo? = null
     val currentLens: LensInfo? = null
@@ -694,7 +699,11 @@ private fun LumaCameraApp() {
         val engine = camera2Engine
         if (engine == null || !camera2Ready) { status = "CAMERA NOT READY"; return }
         recordingIsCompanion = companion
-        engine.startRecording(File(context.cacheDir, "luma_${stamp()}.mp4"), audioGranted)
+        engine.startRecording(
+            File(context.cacheDir, "luma_${stamp()}.mp4"),
+            audioGranted,
+            if (quality == "720p") 720 else 1080
+        )
         if (companion) android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
             if (isRecording && recordingIsCompanion) camera2Engine?.stopRecording()
         }, 2500L)
@@ -704,7 +713,6 @@ private fun LumaCameraApp() {
         val engine = Camera2Engine(context, object : Camera2Engine.Listener {
             override fun onCameraOpened(cameraId: String, characteristics: CameraCharacteristics) {
                 camera2Characteristics = characteristics
-                camera2Ready = true
                 videoStabilizationSupported = characteristics.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
                     ?.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON) == true
                 camera2Engine?.setZoom(zoom.coerceIn(1f,
@@ -712,6 +720,7 @@ private fun LumaCameraApp() {
                 camera2Engine?.setVideoStabilization(videoStabilization)
                 camera2Engine?.setPhotoFlashMode(when (flashMode) { FlashMode.OFF -> 0; FlashMode.AUTO -> 1; FlashMode.ON -> 2 })
             }
+            override fun onPreviewReady() { camera2Ready = true }
             override fun onCameraError(message: String) { camera2Ready = false; status = "CAMERA ERROR: $message" }
             override fun onJpegCaptured(bytes: ByteArray) {
                 val temp = File(context.cacheDir, "luma_${stamp()}.jpg")
