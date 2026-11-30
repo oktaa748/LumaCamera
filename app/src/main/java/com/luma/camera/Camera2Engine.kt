@@ -261,8 +261,10 @@ class Camera2Engine(
                 val recorderSurface = recorder.surface
                 val preview = previewSurface ?: error("Preview surface unavailable")
                 val reader = imageReader ?: error("Image reader unavailable")
+                // During recording only preview + encoder surfaces are active. Keeping the JPEG
+                // reader in this session can exceed the device's supported stream combination.
                 camera.createCaptureSession(
-                    listOf(preview, reader.surface, recorderSurface),
+                    listOf(preview, recorderSurface),
                     object : CameraCaptureSession.StateCallback() {
                         override fun onConfigured(configured: CameraCaptureSession) {
                             if (device !== camera) {
@@ -300,6 +302,9 @@ class Camera2Engine(
                             mediaRecorder = null
                             recordingFile = null
                             listener.onVideoRecordingFinished(null, "Recording session configuration failed")
+                            // Restore the normal preview/capture session after a rejected
+                            // encoder stream combination instead of leaving the camera idle.
+                            if (device === camera) createPreviewSession(camera, preview, reader)
                         }
                     },
                     handler
@@ -319,15 +324,21 @@ class Camera2Engine(
             val recorder = mediaRecorder
             val file = recordingFile
             recording = false
+            val camera = device
+            val preview = previewSurface
+            val reader = imageReader
             try {
+                // Stop camera requests before finalizing the encoder so the MP4
+                // receives a clean end-of-stream on devices with stricter HALs.
+                runCatching { session?.stopRepeating() }
+                runCatching { session?.abortCaptures() }
+                runCatching { session?.close() }
+                session = null
                 recorder?.stop()
                 recorder?.reset()
                 recorder?.release()
                 mediaRecorder = null
                 recordingFile = null
-                val camera = device
-                val preview = previewSurface
-                val reader = imageReader
                 if (camera != null && preview != null && reader != null) {
                     createPreviewSession(camera, preview, reader)
                 }
@@ -336,6 +347,10 @@ class Camera2Engine(
                 runCatching { recorder?.reset(); recorder?.release() }
                 mediaRecorder = null
                 recordingFile = null
+                file?.delete()
+                if (camera != null && preview != null && reader != null) {
+                    createPreviewSession(camera, preview, reader)
+                }
                 listener.onVideoRecordingFinished(null, t.message ?: "Recording stop failed")
             }
         }
