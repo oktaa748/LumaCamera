@@ -432,6 +432,9 @@ private fun LumaCameraApp() {
     var grid by remember { mutableStateOf(true) }
     var status by remember { mutableStateOf("") }
     var diagnosticText by remember { mutableStateOf("") }
+    var lastCameraError by remember {
+        mutableStateOf(prefs.getString("last_camera_error", "") ?: "")
+    }
     var lastPhoto by remember { mutableStateOf<Bitmap?>(null) }
     var lastMediaUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var lastMediaIsVideo by remember { mutableStateOf(false) }
@@ -639,6 +642,7 @@ private fun LumaCameraApp() {
             Stabilization: ${if (videoStabilizationSupported) "SUPPORTED" else "NOT DETECTED"}
             Camera backend: Native Camera2
             Motion Photo: companion MP4 clip
+            Last Camera2 error: ${lastCameraError.ifBlank { "none recorded" }}
         """.trimIndent()
     }
 
@@ -746,7 +750,12 @@ private fun LumaCameraApp() {
             }
             override fun onPreviewSizeChosen(size: Size) { previewBufferSize = size }
             override fun onPreviewReady() { camera2Ready = true }
-            override fun onCameraError(message: String) { camera2Ready = false; status = "CAMERA ERROR: $message" }
+            override fun onCameraError(message: String) {
+                camera2Ready = false
+                lastCameraError = message
+                prefs.edit().putString("last_camera_error", message).apply()
+                status = "CAMERA ERROR: $message"
+            }
             override fun onJpegCaptured(bytes: ByteArray) {
                 val temp = File(context.cacheDir, "luma_${stamp()}.jpg")
                 try { temp.writeBytes(bytes); saveFilteredPhoto(temp); if (livePhotoClip && !isRecording) startCamera2Recording(true) }
