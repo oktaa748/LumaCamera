@@ -524,13 +524,24 @@ class Camera2Engine(
         builder.set(CaptureRequest.FLASH_MODE,
             if (torchEnabled && flashAvailable) CaptureRequest.FLASH_MODE_TORCH
             else CaptureRequest.FLASH_MODE_OFF)
+        // Use electronic video stabilization when the active camera advertises it.
+        // Optical stabilization is enabled independently when the lens exposes OIS.
+        // Devices without either capability are left on the explicit OFF/default path.
         val stabModes = c.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES)
             ?: intArrayOf()
         builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
             if (stabilizationEnabled && stabModes.contains(
                     CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
-                )) CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_ON
-            else CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                )) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+            else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+        val opticalModes = c.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
+        if (!opticalModes.isNullOrEmpty()) {
+            builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
+                if (stabilizationEnabled && opticalModes.contains(
+                        CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                    )) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
+                else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+        }
     }
 
     private fun displayRotationDegrees(): Int {
