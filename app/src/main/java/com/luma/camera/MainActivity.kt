@@ -675,6 +675,8 @@ private fun LumaCameraApp() {
             Torch: ${if (c?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) "AVAILABLE" else "NOT DETECTED"}
             Photo flash: ${flashMode.label}
             Video quality: $quality
+            Macro autofocus: ${if ((c?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+                ?: intArrayOf()).contains(android.hardware.camera2.CaptureRequest.CONTROL_AF_MODE_MACRO)) "SUPPORTED" else "NOT DETECTED"}
             Stabilization EIS: ${if (videoStabilizationSupported) "SUPPORTED" else "NOT DETECTED"}
             Stabilization OIS: ${if ((c?.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION)
                 ?: intArrayOf()).contains(CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)) "SUPPORTED" else "NOT DETECTED"}
