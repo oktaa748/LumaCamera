@@ -1380,6 +1380,19 @@ private fun LumaCameraApp() {
             active.cameraControl.startFocusAndMetering(action)
             focusLocked = lock
             lastFocusPoint = x to y
+            // Saat flash belakang ON, nyalakan LED sebentar agar subjek terlihat saat AF/AE mengukur.
+            if (facing == CameraSelector.LENS_FACING_BACK &&
+                flashMode == FlashMode.ON && active.cameraInfo.hasFlashUnit() && !busy
+            ) {
+                scope.launch {
+                    try {
+                        active.cameraControl.enableTorch(true)
+                        delay(320)
+                    } finally {
+                        try { active.cameraControl.enableTorch(false) } catch (_: Exception) { }
+                    }
+                }
+            }
             // tampilkan kotak kuning di titik ketukan (animasi diulang tiap ketukan lewat focusKey)
             focusPoint = Offset(x, y)
             focusKey++
@@ -2302,7 +2315,20 @@ private fun LumaCameraApp() {
                         // Kotak fokus kuning di titik ketukan (hilang sendiri; tetap tampil bila AE/AF dikunci)
                         val fp = focusPoint
                         if (fp != null && !menuOpen) {
-                            FocusSquare(fp, focusKey, focusLocked)
+                            val aeRange = camera?.cameraInfo?.exposureState?.exposureCompensationRange
+                            val exposureLow = aeRange?.lower ?: -4
+                            val exposureHigh = aeRange?.upper ?: 4
+                            FocusSquare(
+                                point = fp,
+                                key = focusKey,
+                                locked = focusLocked,
+                                exposure = exposure,
+                                exposureRange = exposureLow..exposureHigh,
+                                onExposureChange = { value ->
+                                    exposure = value.coerceIn(exposureLow, exposureHigh)
+                                    camera?.cameraControl?.setExposureCompensationIndex(exposure)
+                                }
+                            )
                         }
 
                         // Macro + zoom (tombol zoom mengikuti kemampuan lensa perangkat)
@@ -3061,7 +3087,14 @@ private fun SettingSwitch(
  * `point` dalam piksel pada koordinat area preview.
  */
 @Composable
-private fun FocusSquare(point: Offset, key: Int, locked: Boolean) {
+private fun FocusSquare(
+    point: Offset,
+    key: Int,
+    locked: Boolean,
+    exposure: Int,
+    exposureRange: IntRange,
+    onExposureChange: (Int) -> Unit
+) {
     val scale = remember { Animatable(1.35f) }
     val alpha = remember { Animatable(1f) }
     val lockedNow by rememberUpdatedState(locked)
@@ -3078,14 +3111,19 @@ private fun FocusSquare(point: Offset, key: Int, locked: Boolean) {
         }
     }
 
+    Box(
+        Modifier.offset {
+            IntOffset((point.x - boxPx / 2f).roundToInt(), (point.y - boxPx / 2f).roundToInt())
+        }.width(132.dp).height(112.dp)
+            .graphicsLayer {
+                alpha = alpha.value
+            }
+    ) {
     Canvas(
-        Modifier
-            .offset { IntOffset((point.x - boxPx / 2f).roundToInt(), (point.y - boxPx / 2f).roundToInt()) }
-            .size(78.dp)
+        Modifier.size(78.dp)
             .graphicsLayer {
                 scaleX = scale.value
                 scaleY = scale.value
-                this.alpha = alpha.value
             }
     ) {
         val sw = 1.6.dp.toPx()
@@ -3103,6 +3141,34 @@ private fun FocusSquare(point: Offset, key: Int, locked: Boolean) {
         drawLine(IosYellow, Offset(size.width / 2f, size.height - sw), Offset(size.width / 2f, size.height - sw - tick), sw)
         drawLine(IosYellow, Offset(sw, size.height / 2f), Offset(sw + tick, size.height / 2f), sw)
         drawLine(IosYellow, Offset(size.width - sw, size.height / 2f), Offset(size.width - sw - tick, size.height / 2f), sw)
+    }
+    // Penggeser exposure vertikal di sisi kanan kotak fokus, seperti kontrol kamera iPhone.
+    if (exposureRange.first < exposureRange.last) {
+        Column(
+            Modifier.align(Alignment.CenterEnd).width(48.dp).height(108.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                if (exposure > 0) "+$exposure" else "$exposure",
+                color = IosYellow,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Slider(
+                value = exposure.toFloat().coerceIn(
+                    exposureRange.first.toFloat(), exposureRange.last.toFloat()
+                ),
+                onValueChange = { onExposureChange(it.roundToInt()) },
+                valueRange = exposureRange.first.toFloat()..exposureRange.last.toFloat(),
+                steps = (exposureRange.last - exposureRange.first - 1).coerceAtLeast(0),
+                modifier = Modifier.width(92.dp).height(28.dp).graphicsLayer {
+                    rotationZ = 270f
+                }
+            )
+            Text("EV", color = Color.White.copy(.75f), fontSize = 9.sp)
+        }
+    }
     }
 }
 
