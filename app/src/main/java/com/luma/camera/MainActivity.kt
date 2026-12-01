@@ -398,8 +398,19 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
             "Kamera belakang yang terlihat CameraX: ${backInfos.size} " +
                 "(id ${backInfos.mapNotNull { camId(it) }.joinToString(",").ifEmpty { "-" }})"
         )
-        val mainInfo = backInfos.firstOrNull() ?: return empty.copy(note = notes.toString())
+        // Jangan menganggap kamera pertama sebagai kamera utama: urutan ID berbeda antar-ROM.
+        // Pilih kamera terpisah yang focal length ekuivalennya paling dekat ke wide standar (26 mm).
+        val mainInfo = backInfos.minByOrNull { info ->
+            val id = camId(info) ?: return@minByOrNull Float.MAX_VALUE
+            val eq = try {
+                eqFocal(mgr.getCameraCharacteristics(id))
+            } catch (_: Exception) {
+                null
+            }
+            if (eq == null) Float.MAX_VALUE else abs(eq - 26f)
+        } ?: return empty.copy(note = notes.toString())
         val mainId = camId(mainInfo) ?: return empty.copy(note = notes.toString())
+        notes.appendLine("Kamera utama dipilih otomatis berdasarkan focal length ekuivalen mendekati 26 mm: id $mainId")
         val mainCh = mgr.getCameraCharacteristics(mainId)
         val zs = mainInfo.zoomState.value
         val mainMin = zs?.minZoomRatio ?: 1f
@@ -592,8 +603,15 @@ private fun afMacroSupported(camera: Camera): Boolean = try {
  * kalau CameraX sudah mengatur EIS, kuncinya tidak ditimpa di sini supaya tidak bentrok.
  */
 @OptIn(ExperimentalCamera2Interop::class)
-private fun applyCameraOptions(camera: Camera, ois: Boolean, eisInterop: Boolean, macroAf: Boolean) {
+private fun applyCameraOptions(
+    camera: Camera,
+    ois: Boolean,
+    eisInterop: Boolean,
+    macroAf: Boolean,
+    photoQuality: Boolean
+) {
     try {
+        val c2 = Camera2CameraInfo.from(camera.cameraInfo)
         val b = CaptureRequestOptions.Builder()
         b.setCaptureRequestOption(
             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
@@ -610,6 +628,29 @@ private fun applyCameraOptions(camera: Camera, ois: Boolean, eisInterop: Boolean
             b.setCaptureRequestOption(
                 CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_MACRO
             )
+        }
+
+        // Minta pipeline ISP bawaan kamera memakai NR dan edge enhancement kualitas tinggi
+        // hanya jika HAL perangkat benar-benar mengiklankan mode tersebut.
+        if (photoQuality) {
+            val nrModes = c2.getCameraCharacteristic(
+                CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES
+            )
+            if (nrModes?.contains(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY) == true) {
+                b.setCaptureRequestOption(
+                    CaptureRequest.NOISE_REDUCTION_MODE,
+                    CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY
+                )
+            }
+            val edgeModes = c2.getCameraCharacteristic(
+                CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES
+            )
+            if (edgeModes?.contains(CameraMetadata.EDGE_MODE_HIGH_QUALITY) == true) {
+                b.setCaptureRequestOption(
+                    CaptureRequest.EDGE_MODE,
+                    CameraMetadata.EDGE_MODE_HIGH_QUALITY
+                )
+            }
         }
         Camera2CameraControl.from(camera.cameraControl).setCaptureRequestOptions(b.build())
     } catch (_: Exception) {
@@ -1753,10 +1794,7 @@ private fun LumaCameraApp() {
                     }
 
                     val image = ImageCapture.Builder()
-                        .setCaptureMode(
-                            if (mode == ShootMode.HD) ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-                            else ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                        )
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
                         .setTargetAspectRatio(
                             if (ratio == "9:16") androidx.camera.core.AspectRatio.RATIO_16_9
                             else androidx.camera.core.AspectRatio.RATIO_4_3
@@ -1935,7 +1973,8 @@ private fun LumaCameraApp() {
             c,
             ois = oisOn && oisSupported,
             eisInterop = eisOn && eisSupported && mode == ShootMode.VIDEO && eisPath == "Camera2",
-            macroAf = macroOn
+            macroAf = macroOn,
+            photoQuality = mode != ShootMode.VIDEO
         )
     }
 
@@ -2146,7 +2185,7 @@ private fun LumaCameraApp() {
                     else -> looked
                 }
                 val baos = ByteArrayOutputStream()
-                finalBmp.compress(Bitmap.CompressFormat.JPEG, if (shotMode == ShootMode.HD) 100 else 95, baos)
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, 98, baos)
                 val sc = 320f / max(finalBmp.width, finalBmp.height)
                 val thumb = Bitmap.createScaledBitmap(
                     finalBmp,
