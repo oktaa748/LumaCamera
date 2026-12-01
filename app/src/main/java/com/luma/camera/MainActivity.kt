@@ -270,6 +270,9 @@ private enum class PhotoFilter(val title: String, val matrix: FloatArray) {
     ORIGINAL("Original", floatArrayOf(
         1f,0f,0f,0f,0f, 0f,1f,0f,0f,0f, 0f,0f,1f,0f,0f, 0f,0f,0f,1f,0f
     )),
+    // Subtle computational-photography inspired profiles; applied identically to preview and saved JPEG.
+    IPHONE_NATURAL("iPhone Natural", styleMatrix(1.04f, 1.025f, warm = .28f, lift = 2f)),
+    IPHONE_VIVID("iPhone Vivid", styleMatrix(1.12f, 1.04f, warm = .18f, lift = 1f)),
     VIVID("Vivid", styleMatrix(1.30f, 1.06f)),
     VIVID_WARM("Vivid Warm", styleMatrix(1.28f, 1.05f, warm = 1f)),
     VIVID_COOL("Vivid Cool", styleMatrix(1.28f, 1.05f, warm = -1f)),
