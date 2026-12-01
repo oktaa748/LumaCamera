@@ -158,7 +158,7 @@ private val LumaGold = Color(0xFFD9B64D)
 private val LumaDarkText = Color(0xFF20232A)
 private val IosYellow = Color(0xFFFFD60A)
 
-private const val LIVE_FPS = 15
+private const val LIVE_FPS = LivePhotoEngine.FPS
 
 private fun stamp(): String =
     SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
@@ -609,213 +609,7 @@ private fun qualityOf(label: String): Quality = when (label) {
     else -> Quality.FHD
 }
 
-// ───────────────────────── Motion Photo (sebelum + sesudah shutter) ─────────────────────────
-
-/** Buffer cincin berisi ±5 detik frame (JPEG kecil, ~15 fps) dari ImageAnalysis. */
-private class FrameRing {
-    class Frame(val tNs: Long, val jpeg: ByteArray)
-
-    private val frames = ArrayDeque<Frame>()
-    @Volatile var w = 0
-    @Volatile var h = 0
-    @Volatile var rotation = 0
-    private var lastNs = 0L
-
-    fun onFrame(img: ImageProxy) {
-        val now = System.nanoTime()
-        if (now - lastNs < 1_000_000_000L / LIVE_FPS - 4_000_000L) return
-        lastNs = now
-        try {
-            val nv21 = yuvToNv21(img)
-            val out = ByteArrayOutputStream(90_000)
-            YuvImage(nv21, ImageFormat.NV21, img.width, img.height, null)
-                .compressToJpeg(Rect(0, 0, img.width, img.height), 70, out)
-            w = img.width
-            h = img.height
-            rotation = img.imageInfo.rotationDegrees
-            synchronized(frames) {
-                frames.addLast(Frame(now, out.toByteArray()))
-                while (frames.isNotEmpty() && now - frames.first().tNs > 5_000_000_000L) frames.removeFirst()
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    fun count(): Int = synchronized(frames) { frames.size }
-
-    fun snapshot(fromNs: Long, toNs: Long): List<Frame> =
-        synchronized(frames) { frames.filter { it.tNs in fromNs..toNs } }
-}
-
-private fun yuvToNv21(img: ImageProxy): ByteArray {
-    val w = img.width
-    val h = img.height
-    val out = ByteArray(w * h * 3 / 2)
-    val yP = img.planes[0]
-    val uP = img.planes[1]
-    val vP = img.planes[2]
-    val yB = yP.buffer
-    val uB = uP.buffer
-    val vB = vP.buffer
-    var pos = 0
-    for (r in 0 until h) {
-        yB.position(r * yP.rowStride)
-        yB.get(out, pos, w)
-        pos += w
-    }
-    for (r in 0 until h / 2) {
-        for (c in 0 until w / 2) {
-            out[pos++] = vB.get(r * vP.rowStride + c * vP.pixelStride)
-            out[pos++] = uB.get(r * uP.rowStride + c * uP.pixelStride)
-        }
-    }
-    return out
-}
-
-private fun fillYuv(image: android.media.Image, bmp: Bitmap) {
-    val w = bmp.width
-    val h = bmp.height
-    val px = IntArray(w * h)
-    bmp.getPixels(px, 0, w, 0, 0, w, h)
-    val yP = image.planes[0]
-    val uP = image.planes[1]
-    val vP = image.planes[2]
-    val yB = yP.buffer
-    val uB = uP.buffer
-    val vB = vP.buffer
-    for (y in 0 until h) {
-        for (x in 0 until w) {
-            val c = px[y * w + x]
-            val r = (c shr 16) and 255
-            val g = (c shr 8) and 255
-            val b = c and 255
-            yB.put(y * yP.rowStride + x * yP.pixelStride,
-                (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(0, 255).toByte())
-            if (y % 2 == 0 && x % 2 == 0) {
-                val ci = y / 2
-                val cj = x / 2
-                uB.put(ci * uP.rowStride + cj * uP.pixelStride,
-                    (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(0, 255).toByte())
-                vB.put(ci * vP.rowStride + cj * vP.pixelStride,
-                    (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(0, 255).toByte())
-            }
-        }
-    }
-}
-
-private fun encodeFramesToMp4(
-    frames: List<FrameRing.Frame>, w: Int, h: Int, rotation: Int, out: File,
-    corrections: List<Pair<Float, Float>>? = null
-): Boolean {
-    var codec: MediaCodec? = null
-    var muxer: MediaMuxer? = null
-    var started = false
-    try {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            setInteger(MediaFormat.KEY_BIT_RATE, 5_000_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, LIVE_FPS)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        }
-        val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        codec = enc
-        enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        enc.start()
-        val mux = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        muxer = mux
-        mux.setOrientationHint(rotation)
-
-        val info = MediaCodec.BufferInfo()
-        val frameUs = 1_000_000L / LIVE_FPS
-        var track = -1
-        var idx = 0
-        var inDone = false
-        var outDone = false
-        while (!outDone) {
-            if (!inDone) {
-                val ii = enc.dequeueInputBuffer(10_000)
-                if (ii >= 0) {
-                    if (idx >= frames.size) {
-                        enc.queueInputBuffer(ii, 0, 0, idx * frameUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        inDone = true
-                    } else {
-                        val jpg = frames[idx].jpeg
-                        val bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.size)
-                        val img = enc.getInputImage(ii)
-                        val shift = corrections?.getOrNull(idx)
-                        val use = if (bmp != null && shift != null && bmp.width == w && bmp.height == h) {
-                            try {
-                                stabilizedFrame(bmp, shift)
-                            } catch (_: Throwable) {
-                                bmp
-                            }
-                        } else bmp
-                        if (use != null && img != null && use.width == w && use.height == h) fillYuv(img, use)
-                        if (use !== bmp) use?.recycle()
-                        bmp?.recycle()
-                        enc.queueInputBuffer(ii, 0, w * h * 3 / 2, idx * frameUs, 0)
-                        idx++
-                    }
-                }
-            }
-            val oi = enc.dequeueOutputBuffer(info, 10_000)
-            if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                track = mux.addTrack(enc.outputFormat)
-                mux.start()
-                started = true
-            } else if (oi >= 0) {
-                val buf = enc.getOutputBuffer(oi)
-                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
-                if (buf != null && info.size > 0 && started) {
-                    buf.position(info.offset)
-                    buf.limit(info.offset + info.size)
-                    mux.writeSampleData(track, buf, info)
-                }
-                enc.releaseOutputBuffer(oi, false)
-                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outDone = true
-            }
-        }
-        return started
-    } catch (_: Exception) {
-        return false
-    } finally {
-        try { codec?.stop() } catch (_: Exception) {}
-        try { codec?.release() } catch (_: Exception) {}
-        try { if (started) muxer?.stop() } catch (_: Exception) {}
-        try { muxer?.release() } catch (_: Exception) {}
-    }
-}
-
-/** JPEG + XMP (Google Motion Photo / MicroVideo) + MP4 ditempel di akhir file. */
-private fun buildMotionPhoto(jpeg: ByteArray, mp4: ByteArray, presentationUs: Long): ByteArray {
-    val xmp = """<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
-<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:GCamera="http://ns.google.com/photos/1.0/camera/" xmlns:Container="http://ns.google.com/photos/1.0/container/" xmlns:Item="http://ns.google.com/photos/1.0/container/item/" GCamera:MotionPhoto="1" GCamera:MotionPhotoVersion="1" GCamera:MotionPhotoPresentationTimestampUs="$presentationUs" GCamera:MicroVideo="1" GCamera:MicroVideoVersion="1" GCamera:MicroVideoOffset="${mp4.size}" GCamera:MicroVideoPresentationTimestampUs="$presentationUs"><Container:Directory><rdf:Seq><rdf:li rdf:parseType="Resource"><Container:Item Item:Mime="image/jpeg" Item:Semantic="Primary" Item:Length="0" Item:Padding="0"/></rdf:li><rdf:li rdf:parseType="Resource"><Container:Item Item:Mime="video/mp4" Item:Semantic="MotionPhoto" Item:Length="${mp4.size}" Item:Padding="0"/></rdf:li></rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta>
-<?xpacket end="w"?>"""
-    val header = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.ISO_8859_1)
-    val xmpBytes = xmp.toByteArray(Charsets.UTF_8)
-    val segLen = 2 + header.size + xmpBytes.size
-
-    // sisipkan setelah segmen APP0 / APP1(Exif) di awal file
-    var at = 2
-    while (at + 4 < jpeg.size && (jpeg[at].toInt() and 0xFF) == 0xFF) {
-        val marker = jpeg[at + 1].toInt() and 0xFF
-        if (marker != 0xE0 && marker != 0xE1) break
-        val len = ((jpeg[at + 2].toInt() and 0xFF) shl 8) or (jpeg[at + 3].toInt() and 0xFF)
-        at += 2 + len
-    }
-
-    val out = ByteArrayOutputStream(jpeg.size + mp4.size + segLen + 4)
-    out.write(jpeg, 0, at)
-    out.write(0xFF)
-    out.write(0xE1)
-    out.write((segLen shr 8) and 0xFF)
-    out.write(segLen and 0xFF)
-    out.write(header)
-    out.write(xmpBytes)
-    out.write(jpeg, at, jpeg.size - at)
-    out.write(mp4)
-    return out.toByteArray()
-}
+// Live Photo capture, AVC encoding, and Motion Photo packaging live in LivePhotoEngine.java.
 
 // ───────────────────────── Performa perangkat ─────────────────────────
 
@@ -1023,7 +817,7 @@ private const val STAB_ZOOM = 1.07f
  * lalu tiap frame digeser sebesar selisihnya (dengan crop 7% supaya tepi tidak terlihat).
  * Hasil: daftar koreksi (px pada resolusi frame) untuk tiap frame.
  */
-private fun stabilizationPath(frames: List<FrameRing.Frame>, frameW: Int, frameH: Int): List<Pair<Float, Float>> {
+private fun stabilizationPath(frames: List<LivePhotoEngine.Frame>, frameW: Int, frameH: Int): List<Pair<Float, Float>> {
     val n = frames.size
     val zero = List(n) { 0f to 0f }
     if (n < 4) return zero
@@ -1312,7 +1106,7 @@ private fun LumaCameraApp() {
     val executor = remember { ContextCompat.getMainExecutor(context) }
     val analysisExecutor = remember { java.util.concurrent.Executors.newSingleThreadExecutor() }
     DisposableEffect(Unit) { onDispose { analysisExecutor.shutdown() } }
-    val ring = remember { FrameRing() }
+    val ring = remember { LivePhotoEngine.FrameRing() }
     val prefs = remember { context.getSharedPreferences("luma_settings", 0) }
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -2064,7 +1858,7 @@ private fun LumaCameraApp() {
                     } catch (_: Throwable) {
                         null
                     }
-                    val ok = encodeFramesToMp4(frames, ring.w, ring.h, ring.rotation, tmp, corrections)
+                    val ok = LivePhotoEngine.encodeFramesToMp4(frames, ring.width, ring.height, ring.rotation, tmp, corrections)
                     if (!ok) {
                         tmp.delete()
                         jpeg
@@ -2072,7 +1866,7 @@ private fun LumaCameraApp() {
                         val mp4 = tmp.readBytes()
                         tmp.delete()
                         val before = frames.count { it.tNs < markNs }
-                        buildMotionPhoto(jpeg, mp4, before * 1_000_000L / LIVE_FPS)
+                        LivePhotoEngine.buildMotionPhoto(jpeg, mp4, before * 1_000_000L / LIVE_FPS)
                     }
                 }
             }
