@@ -1499,7 +1499,7 @@ private fun LumaCameraApp() {
                     val analysis = if (wantAnalysis) {
                         ImageAnalysis.Builder()
                             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                            .setTargetResolution(android.util.Size(1080, 1920))
+                            .setTargetResolution(android.util.Size(720, 1280))
                             .build().also {
                                 it.setAnalyzer(analysisExecutor) { img ->
                                     try {
@@ -1818,7 +1818,7 @@ private fun LumaCameraApp() {
             val liveFilter = filter
             val liveConfig = activeConfig.validated()
             val bytes = withContext(Dispatchers.Default) {
-                if (frames.size < 48) {
+                if (frames.size < 32) {
                     jpeg
                 } else {
                     val best = LivePhotoEngine.selectBestFrame(frames)
