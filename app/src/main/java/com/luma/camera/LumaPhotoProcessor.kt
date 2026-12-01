@@ -125,6 +125,65 @@ internal object LumaPhotoProcessor {
         return result.copy(Bitmap.Config.ARGB_8888, true).also { result.recycle() }
     }
 
+    /**
+     * Averages a short burst for lower random noise. This does not align moving frames;
+     * the user must hold the phone steady. Decode is capped at roughly 4 MP for memory safety.
+     */
+    fun mergeNight(jpegs: List<ByteArray>): ByteArray {
+        require(jpegs.size >= 2) { "Night stack membutuhkan minimal dua frame" }
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(jpegs.first(), 0, jpegs.first().size, bounds)
+        require(bounds.outWidth > 0 && bounds.outHeight > 0) { "Frame Night tidak valid" }
+        var sample = 1
+        while (bounds.outWidth.toLong() * bounds.outHeight / (sample.toLong() * sample) > 4_000_000L) {
+            sample *= 2
+        }
+        val options = BitmapFactory.Options().apply { inSampleSize = sample }
+        val first = BitmapFactory.decodeByteArray(jpegs.first(), 0, jpegs.first().size, options)
+            ?: error("Decode frame Night gagal")
+        val width = first.width
+        val height = first.height
+        val count = width * height
+        val sums = IntArray(count * 3)
+        val pixels = IntArray(count)
+        var accepted = 0
+
+        fun accumulate(bitmap: Bitmap) {
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
+            for (i in 0 until count) {
+                val color = pixels[i]
+                val offset = i * 3
+                sums[offset] += (color shr 16) and 255
+                sums[offset + 1] += (color shr 8) and 255
+                sums[offset + 2] += color and 255
+            }
+            accepted++
+        }
+
+        accumulate(first)
+        first.recycle()
+        for (index in 1 until jpegs.size) {
+            val bytes = jpegs[index]
+            val frame = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: continue
+            if (frame.width == width && frame.height == height) accumulate(frame)
+            frame.recycle()
+        }
+        require(accepted >= 2) { "Frame Night yang valid kurang dari dua" }
+        val lut = IntArray(256) { value ->
+            (255.0 * Math.pow(value / 255.0, .82)).toInt().coerceIn(0, 255)
+        }
+        for (i in 0 until count) {
+            val offset = i * 3
+            pixels[i] = (0xFF shl 24) or
+                (lut[sums[offset] / accepted] shl 16) or
+                (lut[sums[offset + 1] / accepted] shl 8) or
+                lut[sums[offset + 2] / accepted]
+        }
+        val merged = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        merged.setPixels(pixels, 0, width, 0, 0, width, height)
+        return encodeJpeg(merged, 95).also { merged.recycle() }
+    }
+
     fun encodeJpeg(bitmap: Bitmap, quality: Int = 95): ByteArray =
         ByteArrayOutputStream().use { out ->
             bitmap.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(80, 100), out)
