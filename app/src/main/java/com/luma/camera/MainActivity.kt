@@ -807,66 +807,7 @@ private fun stackNight(frames: List<Bitmap>, strength: Float): Bitmap {
     return out
 }
 
-// ───────────────────────── Stabilisasi digital untuk Foto Live ─────────────────────────
-
-private const val STAB_ZOOM = 1.07f
-
-/**
- * Meredam getaran tangan pada klip foto live: gerakan antar-frame diukur, jalurnya dihaluskan,
- * lalu tiap frame digeser sebesar selisihnya (dengan crop 7% supaya tepi tidak terlihat).
- * Hasil: daftar koreksi (px pada resolusi frame) untuk tiap frame.
- */
-private fun stabilizationPath(frames: List<LivePhotoEngine.Frame>, frameW: Int, frameH: Int): List<Pair<Float, Float>> {
-    val n = frames.size
-    val zero = List(n) { 0f to 0f }
-    if (n < 4) return zero
-    val coarse = ArrayList<Gray>(n)
-    val fine = ArrayList<Gray>(n)
-    for (f in frames) {
-        val o = BitmapFactory.Options().apply { inSampleSize = 2 }
-        val b = BitmapFactory.decodeByteArray(f.jpeg, 0, f.jpeg.size, o) ?: return zero
-        coarse.add(grayOf(b, 90))
-        fine.add(grayOf(b, 180))
-        b.recycle()
-    }
-    val px = FloatArray(n)
-    val py = FloatArray(n)
-    for (i in 1 until n) {
-        val c = searchShift(coarse[i - 1], coarse[i], 0, 0, 6, 1)
-        val f = searchShift(fine[i - 1], fine[i], c.first * 2, c.second * 2, 2, 1)
-        px[i] = px[i - 1] + f.first
-        py[i] = py[i - 1] + f.second
-    }
-    val k = frameW / 180f
-    val limit = (STAB_ZOOM - 1f) / 2f * min(frameW, frameH) * .9f
-    val win = 7
-    return List(n) { i ->
-        val a = max(0, i - win)
-        val b = min(n - 1, i + win)
-        var sx = 0f
-        var sy = 0f
-        for (j in a..b) {
-            sx += px[j]
-            sy += py[j]
-        }
-        val cnt = (b - a + 1).toFloat()
-        val dx = (sx / cnt - px[i]) * k
-        val dy = (sy / cnt - py[i]) * k
-        dx.coerceIn(-limit, limit) to dy.coerceIn(-limit, limit)
-    }
-}
-
-private fun stabilizedFrame(src: Bitmap, shift: Pair<Float, Float>): Bitmap {
-    val w = src.width
-    val h = src.height
-    val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-    val m = Matrix()
-    m.postTranslate(-w / 2f, -h / 2f)
-    m.postScale(STAB_ZOOM, STAB_ZOOM)
-    m.postTranslate(w / 2f + shift.first, h / 2f + shift.second)
-    AndroidCanvas(out).drawBitmap(src, m, Paint(Paint.FILTER_BITMAP_FLAG))
-    return out
-}
+// Live Photo stabilization is implemented in LivePhotoEngine.java.
 
 // ───────────────────────── Blur kedalaman (dipakai Portrait sebagai cadangan) ─────────────────────────
 
@@ -1853,7 +1794,7 @@ private fun LumaCameraApp() {
                     val tmp = File(context.cacheDir, "luma_live_${stamp()}.mp4")
                     // stabilisasi digital: meredam getaran tangan pada klip (gagal → klip tetap dibuat tanpa koreksi)
                     val corrections = try {
-                        stabilizationPath(frames, ring.width, ring.height)
+                        LivePhotoEngine.stabilizationPath(frames, ring.width, ring.height)
                     } catch (_: Throwable) {
                         null
                     }
