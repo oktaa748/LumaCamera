@@ -248,6 +248,96 @@ public final class LivePhotoEngine {
         return result;
     }
 
+    private static final float STAB_ZOOM = 1.07f;
+
+    private static final class Gray {
+        final int width, height;
+        final byte[] data;
+        Gray(int width, int height, byte[] data) { this.width = width; this.height = height; this.data = data; }
+    }
+
+    /** Estimates and smooths inter-frame movement for the Live Photo stabilization crop. */
+    public static List<Pair<Float, Float>> stabilizationPath(List<Frame> frames, int frameWidth, int frameHeight) {
+        int n = frames.size();
+        List<Pair<Float, Float>> zero = new ArrayList<>();
+        for (int i = 0; i < n; i++) zero.add(new Pair<>(0f, 0f));
+        if (n < 4) return zero;
+        List<Gray> coarse = new ArrayList<>(n), fine = new ArrayList<>(n);
+        for (Frame frame : frames) {
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inSampleSize = 2;
+            Bitmap bitmap = BitmapFactory.decodeByteArray(frame.jpeg, 0, frame.jpeg.length, options);
+            if (bitmap == null) return zero;
+            coarse.add(toGray(bitmap, 90));
+            fine.add(toGray(bitmap, 180));
+            bitmap.recycle();
+        }
+        float[] px = new float[n], py = new float[n];
+        for (int i = 1; i < n; i++) {
+            int[] c = searchShift(coarse.get(i - 1), coarse.get(i), 0, 0, 6, 1);
+            int[] f = searchShift(fine.get(i - 1), fine.get(i), c[0] * 2, c[1] * 2, 2, 1);
+            px[i] = px[i - 1] + f[0];
+            py[i] = py[i - 1] + f[1];
+        }
+        float scale = frameWidth / 180f;
+        float limit = (STAB_ZOOM - 1f) / 2f * Math.min(frameWidth, frameHeight) * .9f;
+        List<Pair<Float, Float>> result = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            int from = Math.max(0, i - 7), to = Math.min(n - 1, i + 7);
+            float sx = 0f, sy = 0f;
+            for (int k = from; k <= to; k++) { sx += px[k]; sy += py[k]; }
+            float count = to - from + 1;
+            float dx = clampFloat((sx / count - px[i]) * scale, -limit, limit);
+            float dy = clampFloat((sy / count - py[i]) * scale, -limit, limit);
+            result.add(new Pair<>(dx, dy));
+        }
+        return result;
+    }
+
+    private static float clampFloat(float value, float min, float max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static Gray toGray(Bitmap bitmap, int targetWidth) {
+        int targetHeight = Math.max(8, Math.round(targetWidth * (float) bitmap.getHeight() / bitmap.getWidth()));
+        Bitmap scaled = Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true);
+        int[] pixels = new int[targetWidth * targetHeight];
+        scaled.getPixels(pixels, 0, targetWidth, 0, 0, targetWidth, targetHeight);
+        if (scaled != bitmap) scaled.recycle();
+        byte[] data = new byte[pixels.length];
+        for (int i = 0; i < pixels.length; i++) {
+            int c = pixels[i];
+            data[i] = (byte) ((((c >> 16) & 255) * 77 + ((c >> 8) & 255) * 150 + (c & 255) * 29) >> 8);
+        }
+        return new Gray(targetWidth, targetHeight, data);
+    }
+
+    private static int[] searchShift(Gray ref, Gray cur, int dx0, int dy0, int radius, int stride) {
+        int w = ref.width, h = ref.height;
+        long best = Long.MAX_VALUE;
+        int bestX = dx0, bestY = dy0;
+        for (int dy = dy0 - radius; dy <= dy0 + radius; dy++) {
+            for (int dx = dx0 - radius; dx <= dx0 + radius; dx++) {
+                int x0 = Math.max(w / 4, -dx), x1 = Math.min(w * 3 / 4, w - dx);
+                int y0 = Math.max(h / 4, -dy), y1 = Math.min(h * 3 / 4, h - dy);
+                if (x1 <= x0 || y1 <= y0) continue;
+                long sad = 0L;
+                int count = 0;
+                for (int y = y0; y < y1; y += stride) {
+                    int ro = y * w, co = (y + dy) * w + dx;
+                    for (int x = x0; x < x1; x += stride) {
+                        sad += Math.abs((ref.data[ro + x] & 255) - (cur.data[co + x] & 255));
+                        count++;
+                    }
+                }
+                if (count == 0) continue;
+                long score = sad * 1024L / count;
+                if (score < best) { best = score; bestX = dx; bestY = dy; }
+            }
+        }
+        return new int[]{bestX, bestY};
+    }
+
     /** Packages a JPEG and its MP4 motion segment using Google Motion Photo XMP metadata. */
     public static byte[] buildMotionPhoto(byte[] jpeg, byte[] mp4, long presentationUs) {
         String xmp = "<?xpacket begin=\"\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>"
