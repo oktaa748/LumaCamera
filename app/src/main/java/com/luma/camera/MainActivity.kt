@@ -1387,7 +1387,7 @@ private fun LumaCameraApp() {
                 scope.launch {
                     try {
                         active.cameraControl.enableTorch(true)
-                        delay(320)
+                        delay(80)
                     } finally {
                         try { active.cameraControl.enableTorch(false) } catch (_: Exception) { }
                     }
@@ -1967,18 +1967,18 @@ private fun LumaCameraApp() {
         scope.launch {
             busy = true
             if (backFlash) {
-                // Pre-flash, then two short pulses. Keep the second pulse ON through
-                // the actual sensor exposure; turn the LED off only after ImageProxy arrives.
+                // Softer three-stage sequence: initial 200ms pulse, long 800ms pause,
+                // a brief 150ms metering pulse, then final 200ms illumination during exposure.
                 camera?.cameraControl?.enableTorch(true)
                 delay(200)
                 camera?.cameraControl?.enableTorch(false)
-                delay(100)
+                delay(800)
                 camera?.cameraControl?.enableTorch(true)
-                delay(90)
+                delay(150)
                 camera?.cameraControl?.enableTorch(false)
-                delay(100)
+                delay(80)
                 camera?.cameraControl?.enableTorch(true)
-                delay(90)
+                delay(200)
             }
             if (frontFlash) {
                 // Give the display time to reach full brightness before starting exposure.
