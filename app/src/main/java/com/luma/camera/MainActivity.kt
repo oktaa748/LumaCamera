@@ -324,7 +324,8 @@ private data class LensInfo(
 private data class LensPlan(
     val lenses: List<LensInfo>,
     val stops: List<Float>,
-    val macro: LensInfo? = null
+    val macro: LensInfo? = null,
+    val note: String = ""
 )
 
 @OptIn(ExperimentalCamera2Interop::class)
@@ -344,6 +345,21 @@ private fun eqFocal(ch: CameraCharacteristics): Float? {
 private fun megapixels(ch: CameraCharacteristics): Float {
     val px = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE) ?: return 0f
     return px.width * px.height / 1_000_000f
+}
+
+/** Memanggil setter boolean milik builder CameraX lewat refleksi: aman dikompilasi di versi CameraX berapa pun. */
+private fun setBoolSafe(target: Any, method: String, value: Boolean): Boolean = try {
+    target.javaClass.getMethod(method, java.lang.Boolean.TYPE).invoke(target, value)
+    true
+} catch (_: Throwable) {
+    false
+}
+
+/** Apakah CameraX di proyek ini sudah punya CameraSelector.Builder.setPhysicalCameraId (CameraX 1.4+). */
+private fun physicalSelectorAvailable(): Boolean = try {
+    CameraSelector.Builder::class.java.methods.any { it.name == "setPhysicalCameraId" }
+} catch (_: Throwable) {
+    false
 }
 
 @OptIn(ExperimentalCamera2Interop::class)
@@ -368,19 +384,27 @@ private fun buildSelector(facing: Int, lens: LensInfo?): CameraSelector {
  * - logical camera: lensa ultrawide/tele diambil dari ID fisik; yang terjangkau lewat zoom ratio
  *   hanya jadi tombol zoom, yang tidak terjangkau dibuka sebagai lensa fisik (CameraX 1.4+).
  * - kamera terpisah (non-logical): tiap ID jadi lensa sendiri.
+ * Hasil `note` berisi alasan teknis (dipakai di Diagnostik) kalau ultrawide tidak ditemukan.
  */
 @OptIn(ExperimentalCamera2Interop::class)
 private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): LensPlan {
+    val notes = StringBuilder()
     val empty = LensPlan(emptyList(), emptyList())
     return try {
         val mgr = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
         val infos = provider.availableCameraInfos
-        val mainInfo = CameraSelector.DEFAULT_BACK_CAMERA.filter(infos).firstOrNull() ?: return empty
-        val mainId = camId(mainInfo) ?: return empty
+        val backInfos = CameraSelector.DEFAULT_BACK_CAMERA.filter(infos)
+        notes.appendLine(
+            "Kamera belakang yang terlihat CameraX: ${backInfos.size} " +
+                "(id ${backInfos.mapNotNull { camId(it) }.joinToString(",").ifEmpty { "-" }})"
+        )
+        val mainInfo = backInfos.firstOrNull() ?: return empty.copy(note = notes.toString())
+        val mainId = camId(mainInfo) ?: return empty.copy(note = notes.toString())
         val mainCh = mgr.getCameraCharacteristics(mainId)
         val zs = mainInfo.zoomState.value
         val mainMin = zs?.minZoomRatio ?: 1f
         val mainMax = zs?.maxZoomRatio ?: 1f
+        notes.appendLine("Kamera utama id $mainId · zoom CameraX ${zl(mainMin)}–${zl(mainMax)}")
 
         val lenses = mutableListOf(LensInfo(mainId, 1f, mainMax))
         val stops = sortedSetOf(1f)
@@ -389,23 +413,41 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
         // Ultrawide yang terjangkau lewat zoom ratio (Pixel, Samsung, Xiaomi, dll.): cukup baca rentang zoom,
         // tidak perlu membaca kamera fisik sama sekali → tombol ultrawide selalu muncul.
         val uwByZoom = mainMin < .95f
-        if (uwByZoom) stops.add((Math.round(mainMin * 10f) / 10f).coerceAtLeast(.5f))
+        if (uwByZoom) {
+            stops.add((Math.round(mainMin * 10f) / 10f).coerceAtLeast(.5f))
+            notes.appendLine("Ultrawide: lewat zoom di bawah 1x (aktif)")
+        }
 
-        val mainEq = eqFocal(mainCh) ?: return LensPlan(lenses, stops.toList())
-        val canPhysical = CameraSelector.Builder::class.java.methods.any { it.name == "setPhysicalCameraId" }
+        val mainEq = eqFocal(mainCh)
+        if (mainEq == null) {
+            notes.appendLine("Focal length kamera utama tidak terbaca → lensa fisik tidak bisa dibandingkan")
+            return LensPlan(lenses, stops.toList(), null, notes.toString())
+        }
+        val canPhysical = physicalSelectorAvailable()
+        notes.appendLine(
+            "CameraX setPhysicalCameraId: " +
+                if (canPhysical) "tersedia" else "TIDAK tersedia (butuh CameraX 1.4 ke atas)"
+        )
         val phys = if (Build.VERSION.SDK_INT >= 28) mainCh.physicalCameraIds.toList() else emptyList()
+        notes.appendLine("ID fisik di kamera utama: ${if (phys.isEmpty()) "-" else phys.joinToString(",")}")
 
         if (phys.size >= 2) {
             for (pid in phys) {
                 val ch = try {
                     mgr.getCameraCharacteristics(pid)
                 } catch (_: Exception) {
+                    notes.appendLine("Fisik $pid: karakteristik tidak bisa dibaca aplikasi (dikunci sistem)")
                     continue
                 }
-                val eq = eqFocal(ch) ?: continue
+                val eq = eqFocal(ch)
+                if (eq == null) {
+                    notes.appendLine("Fisik $pid: focal length tidak terbaca")
+                    continue
+                }
                 val f = eq / mainEq
                 val snapped = Math.round(f * 10f) / 10f
                 val minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                notes.appendLine("Fisik $pid: ${zl(snapped)}x · ${String.format(Locale.US, "%.0f", megapixels(ch))}MP")
                 // kamera macro khusus: resolusi kecil, fokus sangat dekat (≥ 8 dioptri ≈ ≤ 12 cm)
                 if (macro == null && canPhysical && minFocus >= 8f && megapixels(ch) <= 5.5f && f in .7f..2.6f) {
                     macro = LensInfo(pid, 1f, 1f, mainId)
@@ -434,6 +476,7 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
                 val f = eq / mainEq
                 val snapped = Math.round(f * 10f) / 10f
                 val minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+                notes.appendLine("Kamera terpisah id $id: ${zl(snapped)}x · ${String.format(Locale.US, "%.0f", megapixels(ch))}MP")
                 if (macro == null && minFocus >= 8f && megapixels(ch) <= 5.5f && f in .7f..2.6f) {
                     macro = LensInfo(id, 1f, info.zoomState.value?.maxZoomRatio ?: 1f)
                     continue
@@ -445,9 +488,17 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
                 }
             }
         }
-        LensPlan(lenses.sortedBy { it.factor }, stops.toList(), macro)
-    } catch (_: Exception) {
-        empty
+        val hasUw = uwByZoom || lenses.any { it.factor < .95f }
+        if (!hasUw) {
+            notes.appendLine(
+                "Ultrawide TIDAK ditemukan: tidak lewat zoom <1x, tidak sebagai kamera terpisah, " +
+                    "dan tidak sebagai lensa fisik yang bisa dibuka."
+            )
+        }
+        LensPlan(lenses.sortedBy { it.factor }, stops.toList(), macro, notes.toString())
+    } catch (e: Exception) {
+        notes.appendLine("Deteksi lensa gagal: ${e.javaClass.simpleName}")
+        empty.copy(note = notes.toString())
     }
 }
 
@@ -536,24 +587,25 @@ private fun afMacroSupported(camera: Camera): Boolean = try {
 
 /**
  * Semua opsi Camera2 diset sekali jalan (setCaptureRequestOptions menimpa yang lama).
- * OIS dan EIS TIDAK dinyalakan bersamaan: keduanya sama-sama mengoreksi gerak, sehingga dobel koreksi
- * dan crop EIS yang agresif menimbulkan efek jelly. Bila OIS aktif, EIS ditahan.
+ * OIS dan EIS sekarang berdiri sendiri (hybrid, seperti kamera bawaan HP): tidak lagi saling mematikan.
+ * EIS lewat Camera2 hanya dipakai bila jalur CameraX (setVideoStabilizationEnabled) tidak tersedia;
+ * kalau CameraX sudah mengatur EIS, kuncinya tidak ditimpa di sini supaya tidak bentrok.
  */
 @OptIn(ExperimentalCamera2Interop::class)
-private fun applyCameraOptions(camera: Camera, ois: Boolean, eis: Boolean, macroAf: Boolean) {
+private fun applyCameraOptions(camera: Camera, ois: Boolean, eisInterop: Boolean, macroAf: Boolean) {
     try {
         val b = CaptureRequestOptions.Builder()
-        val useEis = eis && !ois
         b.setCaptureRequestOption(
             CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE,
             if (ois) CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON
             else CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_OFF
         )
-        b.setCaptureRequestOption(
-            CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
-            if (useEis) CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
-            else CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_OFF
-        )
+        if (eisInterop) {
+            b.setCaptureRequestOption(
+                CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE,
+                CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON
+            )
+        }
         if (macroAf && afMacroSupported(camera)) {
             b.setCaptureRequestOption(
                 CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_MACRO
@@ -563,6 +615,14 @@ private fun applyCameraOptions(camera: Camera, ois: Boolean, eis: Boolean, macro
     } catch (_: Exception) {
     }
 }
+
+/** Satu set use case yang berhasil di-bind (stab = EIS lewat CameraX benar-benar dipasang). */
+private class BoundSet(
+    val cam: Camera,
+    val image: ImageCapture,
+    val video: VideoCapture<Recorder>,
+    val stab: Boolean
+)
 
 private fun qualityLabel(q: Quality): String? = when (q) {
     Quality.UHD -> "4K"
@@ -1406,6 +1466,8 @@ private fun LumaCameraApp() {
     var eisOn by remember { mutableStateOf(true) }
     var oisSupported by remember { mutableStateOf(false) }
     var eisSupported by remember { mutableStateOf(false) }
+    // jalur EIS yang benar-benar aktif: "-" (tidak ada), "CameraX" (setVideoStabilizationEnabled), "Camera2" (interop)
+    var eisPath by remember { mutableStateOf("-") }
 
     var apertureIdx by remember { mutableIntStateOf(1) }
     var focusFrac by remember { mutableStateOf(.5f to .5f) }
@@ -1414,6 +1476,7 @@ private fun LumaCameraApp() {
     // Multi-lens
     var backLenses by remember { mutableStateOf<List<LensInfo>>(emptyList()) }
     var opticalStops by remember { mutableStateOf<List<Float>>(emptyList()) }
+    var lensNote by remember { mutableStateOf("") }
     var lensesDetected by remember { mutableStateOf(false) }
     var currentLensId by remember { mutableStateOf<String?>(null) }
     var switching by remember { mutableStateOf(false) }
@@ -1672,54 +1735,68 @@ private fun LumaCameraApp() {
                     ?: backLenses.minByOrNull { abs(it.factor - 1f) }
                 else -> null
             }
-            val wantAnalysis = livePhotoClip && liveSupported
+            // EIS lewat CameraX hanya dipasang saat mode VIDEO (preview ikut sedikit ter-crop oleh EIS).
+            // Saat EIS aktif, analisis Foto Live dilepas supaya kombinasi use case tidak ditolak perangkat.
+            val wantStab = eisOn && mode == ShootMode.VIDEO
+            val wantAnalysis = livePhotoClip && liveSupported && !wantStab
             try {
                 val provider = future.get()
                 val selector = buildSelector(facing, lens)
 
-                val preview = Preview.Builder().build().also {
-                    it.setSurfaceProvider(previewView.surfaceProvider)
-                }
+                fun attempt(stab: Boolean): BoundSet {
+                    val preview = Preview.Builder().build().also {
+                        it.setSurfaceProvider(previewView.surfaceProvider)
+                    }
 
-                val image = ImageCapture.Builder()
-                    .setCaptureMode(
-                        if (mode == ShootMode.HD) ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-                        else ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                    )
-                    .setTargetAspectRatio(
-                        if (ratio == "9:16") androidx.camera.core.AspectRatio.RATIO_16_9
-                        else androidx.camera.core.AspectRatio.RATIO_4_3
-                    )
-                    .setFlashMode(imageFlash())
-                    .build()
-
-                val recorder = Recorder.Builder()
-                    .setQualitySelector(
-                        QualitySelector.from(
-                            qualityOf(quality),
-                            FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+                    val image = ImageCapture.Builder()
+                        .setCaptureMode(
+                            if (mode == ShootMode.HD) ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
+                            else ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
                         )
-                    )
-                    .build()
-                val video = VideoCapture.withOutput(recorder)
+                        .setTargetAspectRatio(
+                            if (ratio == "9:16") androidx.camera.core.AspectRatio.RATIO_16_9
+                            else androidx.camera.core.AspectRatio.RATIO_4_3
+                        )
+                        .setFlashMode(imageFlash())
+                        .build()
 
-                @Suppress("DEPRECATION")
-                val analysis = if (wantAnalysis) {
-                    ImageAnalysis.Builder()
-                        .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                        .setTargetResolution(android.util.Size(720, 1280))
-                        .build().also {
-                            it.setAnalyzer(analysisExecutor) { img ->
-                                try {
-                                    ring.onFrame(img)
-                                } finally {
-                                    img.close()
+                    val recorder = Recorder.Builder()
+                        .setQualitySelector(
+                            QualitySelector.from(
+                                qualityOf(quality),
+                                FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
+                            )
+                        )
+                        .build()
+                    val videoBuilder = VideoCapture.Builder(recorder)
+                    val stabApplied = stab && setBoolSafe(videoBuilder, "setVideoStabilizationEnabled", true)
+                    val video = videoBuilder.build()
+
+                    @Suppress("DEPRECATION")
+                    val analysis = if (wantAnalysis) {
+                        ImageAnalysis.Builder()
+                            .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                            .setTargetResolution(android.util.Size(720, 1280))
+                            .build().also {
+                                it.setAnalyzer(analysisExecutor) { img ->
+                                    try {
+                                        ring.onFrame(img)
+                                    } finally {
+                                        img.close()
+                                    }
                                 }
                             }
-                        }
-                } else null
+                    } else null
 
-                provider.unbindAll()
+                    provider.unbindAll()
+
+                    val cam = if (analysis != null) {
+                        provider.bindToLifecycle(lifecycle, selector, preview, image, video, analysis)
+                    } else {
+                        provider.bindToLifecycle(lifecycle, selector, preview, image, video)
+                    }
+                    return BoundSet(cam, image, video, stabApplied)
+                }
 
                 if (snapshotShow) {
                     var sawIdle = false
@@ -1735,15 +1812,22 @@ private fun LumaCameraApp() {
                     })
                 }
 
-                val bound = if (analysis != null) {
-                    provider.bindToLifecycle(lifecycle, selector, preview, image, video, analysis)
+                // Coba dengan EIS CameraX; kalau perangkat menolak, ulangi tanpa EIS CameraX
+                // (EIS lalu diminta lewat Camera2 di efek stabilizer).
+                val set = if (wantStab) {
+                    try {
+                        attempt(true)
+                    } catch (_: Exception) {
+                        attempt(false)
+                    }
                 } else {
-                    provider.bindToLifecycle(lifecycle, selector, preview, image, video)
+                    attempt(false)
                 }
+                val bound = set.cam
 
                 camera = bound
-                capture = image
-                videoCapture = video
+                capture = set.image
+                videoCapture = set.video
 
                 // kualitas video yang benar-benar didukung perangkat
                 val sq = try {
@@ -1759,6 +1843,11 @@ private fun LumaCameraApp() {
                 val (o, e) = stabSupport(context, bound)
                 oisSupported = o
                 eisSupported = e
+                eisPath = when {
+                    !e -> "-"
+                    set.stab -> "CameraX"
+                    else -> "Camera2"
+                }
 
                 val zs = bound.cameraInfo.zoomState.value
                 val minZ = zs?.minZoomRatio ?: 1f
@@ -1816,6 +1905,7 @@ private fun LumaCameraApp() {
                 }
                 opticalStops = plan.stops
                 macroLens = plan.macro
+                lensNote = plan.note
                 backLenses = if (plan.lenses.size >= 2) plan.lenses else emptyList()
                 if (backLenses.size >= 2) {
                     currentLensId = backLenses.minByOrNull { abs(it.factor - 1f) }?.id
@@ -1827,19 +1917,20 @@ private fun LumaCameraApp() {
 
     LaunchedEffect(
         granted, lensesDetected, facing, ratio, quality, currentLensId, backLenses.size, livePhotoClip,
-        mode == ShootMode.HD, macroOn && macroUsesCam
+        mode == ShootMode.HD, macroOn && macroUsesCam, eisOn && mode == ShootMode.VIDEO
     ) {
         if (granted && lensesDetected && !isRecording) bindCamera()
     }
 
-    // Stabilizer: OIS dipakai bila diminta; EIS hanya saat VIDEO dan hanya bila OIS mati/tidak ada
-    // (keduanya bersamaan = dobel koreksi → efek jelly). Mode AF macro ikut diset di sini.
-    LaunchedEffect(camera, oisOn, eisOn, mode, oisSupported, eisSupported, macroOn) {
+    // Stabilizer: OIS dan EIS sekarang berdiri sendiri (hybrid). EIS hanya untuk VIDEO.
+    // Bila CameraX sudah memasang EIS (eisPath == "CameraX"), kunci EIS Camera2 tidak ditimpa lagi.
+    // Mode AF macro ikut diset di sini.
+    LaunchedEffect(camera, oisOn, eisOn, mode, oisSupported, eisSupported, macroOn, eisPath) {
         val c = camera ?: return@LaunchedEffect
         applyCameraOptions(
             c,
             ois = oisOn && oisSupported,
-            eis = eisOn && eisSupported && mode == ShootMode.VIDEO,
+            eisInterop = eisOn && eisSupported && mode == ShootMode.VIDEO && eisPath == "Camera2",
             macroAf = macroOn
         )
     }
@@ -1963,14 +2054,15 @@ private fun LumaCameraApp() {
             Lensa dipakai app: $lensText
             Stop zoom optik: ${if (opticalStops.isEmpty()) "-" else opticalStops.joinToString { zl(it) }}
             OIS: ${if (oisSupported) "ada" else "tidak ada"} · EIS: ${if (eisSupported) "ada" else "tidak ada"}
+            Jalur EIS aktif: $eisPath (CameraX = setVideoStabilizationEnabled, Camera2 = interop)
             Macro: ${if (macroLens != null) "kamera khusus id ${macroLens?.id}" else "via ultrawide / mode AF"}
             Performa: ${tier.name}
             Kualitas video: ${videoQualities.joinToString()}
             Torch: ${if (camera?.cameraInfo?.hasFlashUnit() == true) "AVAILABLE" else "NOT DETECTED"}
             LIVE: ${if (liveSupported) "didukung" else "tidak didukung"}
 
-            DAFTAR KAMERA (Camera2)
-        """.trimIndent() + "\n" + dumpCameras(context)
+            DETEKSI LENSA (alasan ultrawide muncul / tidak)
+        """.trimIndent() + "\n" + lensNote + "\nDAFTAR KAMERA (Camera2)\n" + dumpCameras(context)
     }
 
     fun insertJpeg(bytes: ByteArray): android.net.Uri? {
@@ -2641,7 +2733,7 @@ private fun LumaCameraApp() {
                         verticalArrangement = if (full) Arrangement.spacedBy(16.dp, Alignment.Bottom)
                         else Arrangement.SpaceEvenly
                     ) {
-                        // Selector mode ala iOS 26 — satu toggle untuk foto, video, portrait, HD, malam, cinematic
+                        // Selector mode ala iOS 26 — 3 mode terlihat sekaligus, geser untuk melihat mode lain
                         ModeSelector(
                             mode = mode,
                             enabled = !isRecording && !busy,
@@ -3045,8 +3137,8 @@ private fun LumaCameraApp() {
                                     SettingSwitch(
                                         "EIS",
                                         if (eisSupported) tr(
-                                            "Hanya video, dan hanya bila OIS mati (OIS+EIS bersamaan memicu efek jelly)",
-                                            "Video only, and only when OIS is off (OIS+EIS together causes jelly)"
+                                            "Stabilizer digital untuk video, bisa aktif bersama OIS (hybrid). Jalur: $eisPath",
+                                            "Digital stabilization for video, works together with OIS (hybrid). Path: $eisPath"
                                         )
                                         else tr("Tidak didukung kamera ini", "Not supported by this camera"),
                                         eisOn && eisSupported, eisSupported
@@ -3062,7 +3154,7 @@ private fun LumaCameraApp() {
                                         diagnosticsOpen = true
                                     }) { Text(tr("SCAN KOMPATIBILITAS PERANGKAT", "SCAN DEVICE COMPATIBILITY")) }
 
-                                    Text("Luma Camera v1.5", fontWeight = FontWeight.Bold)
+                                    Text("Luma Camera v1.6", fontWeight = FontWeight.Bold)
                                     Text("Developer: Oktaa", fontSize = 12.sp)
                                 }
                             },
@@ -3202,7 +3294,11 @@ private fun SettingSwitch(
     }
 }
 
-/** Selector mode ala iOS 26: gelembung kaca yang bisa digeser, membesar saat ditekan, lalu snap saat dilepas. */
+/**
+ * Selector mode ala iOS: hanya 3 mode terlihat sekaligus, mode terpilih selalu di tengah (gelembung kaca).
+ * Geser ke kiri/kanan untuk memunculkan mode lain; saat dilepas, mode terdekat di-snap ke tengah dan dipilih.
+ * Ketuk mode di sisi kiri/kanan untuk langsung pindah ke sana.
+ */
 @Composable
 private fun ModeSelector(
     mode: ShootMode,
@@ -3211,33 +3307,38 @@ private fun ModeSelector(
     modifier: Modifier = Modifier
 ) {
     val modes = ShootMode.values()
+    val last = modes.size - 1
+    val visible = 3
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
     BoxWithConstraints(modifier.height(50.dp)) {
         val totalPx = with(density) { maxWidth.toPx() }
-        val itemPx = totalPx / modes.size
-        val itemDp = maxWidth / modes.size
-        val off = remember { Animatable(0f) }
+        val itemPx = totalPx / visible
+        val itemDp = maxWidth / visible
+        // posisi dalam satuan "indeks mode" (pecahan = sedang bergeser di antara dua mode)
+        val pos = remember { Animatable(modes.indexOf(mode).toFloat()) }
         var dragging by remember { mutableStateOf(false) }
         var pressed by remember { mutableStateOf(false) }
         val idx = modes.indexOf(mode)
 
-        LaunchedEffect(idx, itemPx) {
-            if (!dragging) off.animateTo(idx * itemPx, spring(dampingRatio = .72f, stiffness = 350f))
+        LaunchedEffect(idx) {
+            if (!dragging) pos.animateTo(idx.toFloat(), spring(dampingRatio = .72f, stiffness = 350f))
         }
 
         val bubble by animateFloatAsState(
-            if (pressed || dragging) 1.18f else 1f,
+            if (pressed || dragging) 1.12f else 1f,
             spring(dampingRatio = .5f, stiffness = 380f),
             label = "bubble"
         )
-        val nearest = (off.value / itemPx).roundToInt().coerceIn(0, modes.size - 1)
+        val nearest = pos.value.roundToInt().coerceIn(0, last)
 
+        // latar kaca
         Box(Modifier.matchParentSize().liquidGlass(CircleShape))
 
+        // gelembung kaca: selalu di tengah
         Box(
-            Modifier.offset { IntOffset(off.value.roundToInt(), 0) }
+            Modifier.align(Alignment.Center)
                 .width(itemDp)
                 .fillMaxHeight()
                 .padding(3.dp)
@@ -3245,8 +3346,10 @@ private fun ModeSelector(
                 .liquidGlass(CircleShape, dark = .35f, light = if (pressed || dragging) 2.4f else 1.6f)
         )
 
-        Row(
+        // deretan mode yang bergeser di belakang gelembung (yang di luar 3 slot terpotong, muncul saat digeser)
+        Box(
             Modifier.matchParentSize()
+                .clip(CircleShape)
                 .pointerInput(enabled, itemPx) {
                     detectTapGestures(
                         onPress = {
@@ -3254,9 +3357,10 @@ private fun ModeSelector(
                             tryAwaitRelease()
                             pressed = false
                         },
-                        onTap = { pos ->
+                        onTap = { p ->
                             if (enabled) {
-                                onSelect(modes[(pos.x / itemPx).toInt().coerceIn(0, modes.size - 1)])
+                                val t = (pos.value + (p.x - totalPx / 2f) / itemPx).roundToInt().coerceIn(0, last)
+                                onSelect(modes[t])
                             }
                         }
                     )
@@ -3265,40 +3369,46 @@ private fun ModeSelector(
                     detectHorizontalDragGestures(
                         onDragStart = { if (enabled) dragging = true },
                         onDragEnd = {
-                            val t = (off.value / itemPx).roundToInt().coerceIn(0, modes.size - 1)
+                            val t = pos.value.roundToInt().coerceIn(0, last)
                             dragging = false
                             if (enabled) onSelect(modes[t])
                             scope.launch {
-                                off.animateTo(t * itemPx, spring(dampingRatio = .72f, stiffness = 350f))
+                                pos.animateTo(t.toFloat(), spring(dampingRatio = .72f, stiffness = 350f))
                             }
                         },
                         onDragCancel = {
                             dragging = false
                             scope.launch {
-                                off.animateTo(idx * itemPx, spring(dampingRatio = .72f, stiffness = 350f))
+                                pos.animateTo(idx.toFloat(), spring(dampingRatio = .72f, stiffness = 350f))
                             }
                         },
                         onHorizontalDrag = { change, dx ->
                             if (enabled) {
                                 change.consume()
                                 scope.launch {
-                                    off.snapTo((off.value + dx).coerceIn(0f, itemPx * (modes.size - 1)))
+                                    pos.snapTo((pos.value - dx / itemPx).coerceIn(0f, last.toFloat()))
                                 }
                             }
                         }
                     )
-                },
-            verticalAlignment = Alignment.CenterVertically
+                }
         ) {
             modes.forEachIndexed { i, m ->
-                Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                val d = abs(i - pos.value)
+                Box(
+                    Modifier.width(itemDp)
+                        .fillMaxHeight()
+                        .offset { IntOffset(((totalPx - itemPx) / 2f + (i - pos.value) * itemPx).roundToInt(), 0) },
+                    contentAlignment = Alignment.Center
+                ) {
                     Text(
                         m.title,
                         color = if (i == nearest) IosYellow else Color.White.copy(.85f),
-                        fontSize = if (modes.size > 5) 9.5.sp else 11.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
-                        softWrap = false
+                        softWrap = false,
+                        modifier = Modifier.graphicsLayer { alpha = (1f - .35f * d).coerceIn(0f, 1f) }
                     )
                 }
             }
