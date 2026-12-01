@@ -1787,29 +1787,51 @@ private fun LumaCameraApp() {
 
     fun finishLivePhoto(jpeg: ByteArray, markNs: Long) {
         scope.launch {
-            val waitMs = (markNs + 1_500_000_000L - System.nanoTime()) / 1_000_000L + 150L
+            // Record the full two-second post-shutter window before encoding.
+            val waitMs = (markNs + 2_000_000_000L - System.nanoTime()) / 1_000_000L + 250L
             if (waitMs > 0) delay(waitMs)
-            val frames = ring.snapshot(markNs - 1_500_000_000L, markNs + 1_500_000_000L)
+            val frames = ring.snapshot(markNs - 2_000_000_000L, markNs + 2_000_000_000L)
+            val liveFilter = filter
+            val liveConfig = activeConfig.validated()
             val bytes = withContext(Dispatchers.Default) {
-                if (frames.size < 8) {
+                if (frames.size < 48) {
                     jpeg
                 } else {
+                    val best = LivePhotoEngine.selectBestFrame(frames)
                     val tmp = File(context.cacheDir, "luma_live_${stamp()}.mp4")
-                    // stabilisasi digital: meredam getaran tangan pada klip (gagal → klip tetap dibuat tanpa koreksi)
+                    // Stabilize the complete 4-second clip without changing its timing.
                     val corrections = try {
                         LivePhotoEngine.stabilizationPath(frames, ring.width, ring.height)
                     } catch (_: Throwable) {
                         null
                     }
-                    val ok = LivePhotoEngine.encodeFramesToMp4(frames, ring.width, ring.height, ring.rotation, tmp, corrections)
-                    if (!ok) {
+                    val ok = LivePhotoEngine.encodeFramesToMp4(
+                        frames, ring.width, ring.height, ring.rotation, tmp, corrections
+                    )
+                    if (!ok || best == null) {
                         tmp.delete()
                         jpeg
                     } else {
-                        val mp4 = tmp.readBytes()
-                        tmp.delete()
-                        val before = frames.count { it.tNs < markNs }
-                        LivePhotoEngine.buildMotionPhoto(jpeg, mp4, before * 1_000_000L / LivePhotoEngine.FPS)
+                        val raw = BitmapFactory.decodeByteArray(best.jpeg, 0, best.jpeg.size)
+                        if (raw == null) {
+                            tmp.delete()
+                            jpeg
+                        } else {
+                            val oriented = if (ring.rotation != 0) {
+                                val matrix = Matrix().apply { postRotate(ring.rotation.toFloat()) }
+                                Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+                                    .also { if (it !== raw) raw.recycle() }
+                            } else raw
+                            val looked = renderLook(oriented, lookMatrix(liveFilter, liveConfig))
+                            if (looked !== oriented) oriented.recycle()
+                            val out = ByteArrayOutputStream()
+                            looked.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                            looked.recycle()
+                            val mp4 = tmp.readBytes()
+                            tmp.delete()
+                            val presentationUs = ((best.tNs - frames.first().tNs) / 1_000L).coerceAtLeast(0L)
+                            LivePhotoEngine.buildMotionPhoto(out.toByteArray(), mp4, presentationUs)
+                        }
                     }
                 }
             }
@@ -1890,6 +1912,8 @@ private fun LumaCameraApp() {
         }
         if (busy) return
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        // The Live Photo timeline is anchored to the user's shutter press, not the later callback.
+        val shutterMarkNs = System.nanoTime()
         val shotMode = mode
         // Flash ON = "berkedip": menyala singkat saat shutter ditekan, MATI begitu frame terambil
         // (bukan menunggu file selesai ditulis), baru gambar diproses. Night tidak memakai flash.
@@ -1897,7 +1921,9 @@ private fun LumaCameraApp() {
             fastFlash && shotMode != ShootMode.NIGHT && camera?.cameraInfo?.hasFlashUnit() == true
         val frontFlash = facing == CameraSelector.LENS_FACING_FRONT && flashMode == FlashMode.ON &&
             shotMode != ShootMode.NIGHT
-        val live = livePhotoClip && liveSupported && ring.count() >= 8 && shotMode != ShootMode.NIGHT
+        // Require almost two seconds of pre-roll; otherwise save a normal still instead of a truncated Live Photo.
+        val live = livePhotoClip && liveSupported &&
+            ring.hasPreRoll(shutterMarkNs, 1_900_000_000L) && shotMode != ShootMode.NIGHT
         val frameCount = if (shotMode == ShootMode.NIGHT) 4 else 1
         val nightStrength = activeConfig.validated().nightStrength
 
@@ -1936,7 +1962,7 @@ private fun LumaCameraApp() {
             }
             flashTarget = if (backFlash || frontFlash) .95f else .5f
 
-            var markNs = System.nanoTime()
+            val markNs = shutterMarkNs
             val shots = ArrayList<CapturedPhoto>()
             var errorCode = -1
             for (i in 0 until frameCount) {
@@ -1946,9 +1972,7 @@ private fun LumaCameraApp() {
                 val done = CompletableDeferred<CapturedPhoto?>()
                 image.takePicture(executor, object : ImageCapture.OnImageCapturedCallback() {
                     override fun onCaptureSuccess(img: ImageProxy) {
-                        // Anchor the motion clip to the actual still-capture callback, not the
-                        // earlier shutter request (which can precede exposure by several frames).
-                        if (i == 0) markNs = System.nanoTime()
+                        // Live Photo timing remains anchored to the physical shutter press.
                         // The image has completed exposure; now safely switch the LED off.
                         if (backFlash) camera?.cameraControl?.enableTorch(false)
                         screenFlash = false
