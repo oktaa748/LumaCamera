@@ -1923,7 +1923,7 @@ private fun LumaCameraApp() {
             }
             flashTarget = if (backFlash || frontFlash) .95f else .5f
 
-            val markNs = System.nanoTime()
+            var markNs = System.nanoTime()
             val shots = ArrayList<CapturedPhoto>()
             var errorCode = -1
             for (i in 0 until frameCount) {
@@ -1933,6 +1933,9 @@ private fun LumaCameraApp() {
                 val done = CompletableDeferred<CapturedPhoto?>()
                 image.takePicture(executor, object : ImageCapture.OnImageCapturedCallback() {
                     override fun onCaptureSuccess(img: ImageProxy) {
+                        // Anchor the motion clip to the actual still-capture callback, not the
+                        // earlier shutter request (which can precede exposure by several frames).
+                        if (i == 0) markNs = System.nanoTime()
                         // frame sudah terambil → flash langsung dimatikan
                         if (backFlash && !torch) camera?.cameraControl?.enableTorch(false)
                         screenFlash = false
