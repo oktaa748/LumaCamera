@@ -422,6 +422,8 @@ private fun LumaCameraApp() {
     var previewRotation by remember { mutableIntStateOf(0) }
     var recordingIsCompanion by remember { mutableStateOf(false) }
     var isRecording by remember { mutableStateOf(false) }
+    var nightCaptureInProgress by remember { mutableStateOf(false) }
+    var nightFrames by remember { mutableStateOf<List<ByteArray>>(emptyList()) }
     var videoStabilization by remember { mutableStateOf(prefs.getBoolean("video_stabilization", true)) }
     var videoStabilizationSupported by remember { mutableStateOf(false) }
     var flashMode by remember { mutableStateOf(FlashMode.OFF) }
@@ -804,15 +806,54 @@ private fun LumaCameraApp() {
             override fun onPreviewSizeChosen(size: Size) { previewBufferSize = size }
             override fun onPreviewReady() { camera2Ready = true }
             override fun onCameraError(message: String) {
+                nightCaptureInProgress = false
+                nightFrames = emptyList()
                 camera2Ready = false
                 lastCameraError = message
                 prefs.edit().putString("last_camera_error", message).apply()
                 status = "CAMERA ERROR: $message"
             }
             override fun onJpegCaptured(bytes: ByteArray) {
-                val temp = File(context.cacheDir, "luma_${stamp()}.jpg")
-                try { temp.writeBytes(bytes); saveFilteredPhoto(temp); if (livePhotoClip && !isRecording) startCamera2Recording(true) }
-                catch (t: Throwable) { temp.delete(); status = "PHOTO FAILED: ${t.message ?: "capture error"}" }
+                scope.launch {
+                    if (nightCaptureInProgress) {
+                        val frames = nightFrames + listOf(bytes)
+                        nightFrames = frames
+                        status = tr("NIGHT STACK ${frames.size}/5 · TAHAN STABIL", "NIGHT STACK ${frames.size}/5 · HOLD STEADY")
+                        if (frames.size < 5) {
+                            delay(180)
+                            camera2Engine?.captureStill()
+                        } else {
+                            nightCaptureInProgress = false
+                            nightFrames = emptyList()
+                            camera2Engine?.setPhotoFlashMode(when (flashMode) {
+                                FlashMode.OFF -> 0
+                                FlashMode.AUTO -> 1
+                                FlashMode.ON -> 2
+                            })
+                            val merged = withContext(Dispatchers.Default) {
+                                runCatching { LumaPhotoProcessor.mergeNight(frames) }.getOrNull()
+                            }
+                            if (merged == null) {
+                                status = "NIGHT STACK FAILED"
+                            } else {
+                                val temp = File(context.cacheDir, "luma_night_${stamp()}.jpg")
+                                runCatching { temp.writeBytes(merged) }
+                                    .onSuccess { saveFilteredPhoto(temp) }
+                                    .onFailure { temp.delete(); status = "NIGHT SAVE FAILED" }
+                            }
+                        }
+                    } else {
+                        val temp = File(context.cacheDir, "luma_${stamp()}.jpg")
+                        try {
+                            temp.writeBytes(bytes)
+                            saveFilteredPhoto(temp)
+                            if (livePhotoClip && !isRecording && mode != ShootMode.NIGHT) startCamera2Recording(true)
+                        } catch (t: Throwable) {
+                            temp.delete()
+                            status = "PHOTO FAILED: ${t.message ?: "capture error"}"
+                        }
+                    }
+                }
             }
             override fun onVideoRecordingStarted(output: File) {
                 isRecording = true; status = if (recordingIsCompanion) "SAVING LIVE CLIP..." else "RECORDING"
@@ -865,6 +906,21 @@ private fun LumaCameraApp() {
         camera2Engine?.captureStill()
     }
 
+    fun doNightStack() {
+        if (!camera2Ready || camera2Engine == null) { status = "CAMERA NOT READY"; return }
+        if (nightCaptureInProgress) return
+        nightFrames = emptyList()
+        nightCaptureInProgress = true
+        camera2Engine?.setPhotoFlashMode(0)
+        shutterFlash = true
+        status = tr("NIGHT STACK 1/5 · TAHAN STABIL", "NIGHT STACK 1/5 · HOLD STEADY")
+        camera2Engine?.captureStill()
+    }
+
+    fun captureCurrentMode() {
+        if (mode == ShootMode.NIGHT) doNightStack() else doCapture()
+    }
+
     fun onShutter() {
         if (mode == ShootMode.VIDEO) {
             if (isRecording) {
@@ -885,11 +941,11 @@ private fun LumaCameraApp() {
                         delay(1000)
                     }
                     countdown = 0
-                    doCapture()
+                    captureCurrentMode()
                     timerJob = null
                 }
             } else {
-                doCapture()
+                captureCurrentMode()
             }
         }
     }
