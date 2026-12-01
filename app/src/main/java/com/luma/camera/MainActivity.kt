@@ -359,7 +359,7 @@ private fun setTorchStrengthPercent(context: Context, info: CameraInfo?, percent
         if (maximum <= 1) return false
         val level = (1f + (maximum - 1) * (percent.coerceIn(1, 100) / 100f))
             .roundToInt().coerceIn(1, maximum)
-        manager.setTorchStrengthLevel(id, level)
+        manager.turnOnTorchWithStrengthLevel(id, level)
         true
     } catch (_: Throwable) {
         false
