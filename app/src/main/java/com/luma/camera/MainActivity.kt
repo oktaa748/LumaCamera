@@ -650,32 +650,16 @@ private fun LumaCameraApp() {
     }
 
     fun saveFilteredPhoto(temp: File) {
+        var source: Bitmap? = null
+        var outputBitmap: Bitmap? = null
+        var savedUri: android.net.Uri? = null
         try {
-            val source = BitmapFactory.decodeFile(temp.absolutePath) ?: error("Cannot decode photo")
-            val outputBitmap = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
-            val canvas = AndroidCanvas(outputBitmap)
             val config = activeConfig.validated()
-
-            val combinedMatrix = ColorMatrix(filter.matrix).apply {
-                postConcat(ColorMatrix().apply { setSaturation(config.saturation) })
-                val c = config.contrast
-                val offset = 128f * (1f - c)
-                postConcat(
-                    ColorMatrix(
-                        floatArrayOf(
-                            c, 0f, 0f, 0f, offset + config.temperature * .12f,
-                            0f, c, 0f, 0f, offset + config.tint * .04f,
-                            0f, 0f, c, 0f, offset - config.temperature * .12f,
-                            0f, 0f, 0f, 1f, 0f
-                        )
-                    )
-                )
-            }
-
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                colorFilter = ColorMatrixColorFilter(combinedMatrix)
-            }
-            canvas.drawBitmap(source, 0f, 0f, paint)
+            val hasColorEdits = filter != PhotoFilter.ORIGINAL ||
+                config.contrast != 1f ||
+                config.saturation != 1f ||
+                config.temperature != 0f ||
+                config.tint != 0f
 
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, "LUMA_${stamp()}.jpg")
@@ -685,21 +669,64 @@ private fun LumaCameraApp() {
             val uri = context.contentResolver.insert(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
             ) ?: error("MediaStore insert failed")
+            savedUri = uri
 
-            context.contentResolver.openOutputStream(uri)?.use {
-                outputBitmap.compress(Bitmap.CompressFormat.JPEG, 95, it)
+            if (!hasColorEdits) {
+                // Keep the camera HAL's original JPEG bitstream intact. Decoding and
+                // re-encoding an untouched capture needlessly loses fine texture.
+                temp.inputStream().use { input ->
+                    context.contentResolver.openOutputStream(uri)?.use { output ->
+                        input.copyTo(output)
+                    } ?: error("Cannot open photo output")
+                }
+                lastPhoto = BitmapFactory.decodeFile(temp.absolutePath)
+            } else {
+                source = BitmapFactory.decodeFile(temp.absolutePath)
+                    ?: error("Cannot decode photo")
+                outputBitmap = Bitmap.createBitmap(
+                    source!!.width, source!!.height, Bitmap.Config.ARGB_8888
+                )
+                val canvas = AndroidCanvas(outputBitmap!!)
+                val combinedMatrix = ColorMatrix(filter.matrix).apply {
+                    postConcat(ColorMatrix().apply { setSaturation(config.saturation) })
+                    val contrast = config.contrast
+                    val offset = 128f * (1f - contrast)
+                    postConcat(
+                        ColorMatrix(
+                            floatArrayOf(
+                                contrast, 0f, 0f, 0f, offset + config.temperature * .12f,
+                                0f, contrast, 0f, 0f, offset + config.tint * .04f,
+                                0f, 0f, contrast, 0f, offset - config.temperature * .12f,
+                                0f, 0f, 0f, 1f, 0f
+                            )
+                        )
+                    )
+                }
+                val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    colorFilter = ColorMatrixColorFilter(combinedMatrix)
+                    isFilterBitmap = true
+                }
+                canvas.drawBitmap(source!!, 0f, 0f, paint)
+
+                context.contentResolver.openOutputStream(uri)?.use { output ->
+                    check(outputBitmap!!.compress(Bitmap.CompressFormat.JPEG, 100, output)) {
+                        "JPEG encoding failed"
+                    }
+                } ?: error("Cannot open photo output")
+                lastPhoto = outputBitmap!!.copy(Bitmap.Config.ARGB_8888, false)
             }
 
-            lastPhoto = outputBitmap.copy(Bitmap.Config.ARGB_8888, false)
             lastMediaUri = uri
             lastMediaIsVideo = false
-            source.recycle()
-            outputBitmap.recycle()
             temp.delete()
             status = "${tr("FOTO TERSIMPAN", "PHOTO SAVED")} · ${filter.title.uppercase(Locale.US)}"
-        } catch (_: Exception) {
-            status = "PHOTO PROCESS FAILED"
+        } catch (t: Exception) {
+            savedUri?.let { runCatching { context.contentResolver.delete(it, null, null) } }
+            status = "PHOTO PROCESS FAILED: ${t.message ?: "unknown error"}"
             temp.delete()
+        } finally {
+            source?.recycle()
+            outputBitmap?.recycle()
         }
     }
 
