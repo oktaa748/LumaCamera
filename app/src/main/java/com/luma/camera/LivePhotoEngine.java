@@ -35,6 +35,8 @@ public final class LivePhotoEngine {
     private static final long FRAME_INTERVAL_NS = 1_000_000_000L / FPS;
 
     private LivePhotoEngine() {}
+    private static volatile String lastError = "unknown";
+    public static String lastError() { return lastError; }
 
     public static final class Frame {
         public final long tNs;
@@ -299,7 +301,8 @@ public final class LivePhotoEngine {
                 }
             }
             return muxerStarted;
-        } catch (Exception ignored) {
+        } catch (Exception error) {
+            lastError = error.getClass().getSimpleName() + ": " + String.valueOf(error.getMessage());
             return false;
         } finally {
             if (codec != null) {
