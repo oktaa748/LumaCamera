@@ -99,6 +99,7 @@ import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
@@ -108,6 +109,7 @@ import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -223,8 +225,9 @@ private fun Modifier.bounceClick(enabled: Boolean = true, onClick: () -> Unit): 
 
 // ───────────────────────── Model ─────────────────────────
 
+// Urutan = urutan di selector (VIDEO · PHOTO · PORTRAIT · HD · NIGHT). Mode CINEMATIC sudah dihapus.
 private enum class ShootMode(val title: String) {
-    CINEMATIC("CINEMATIC"), VIDEO("VIDEO"), PHOTO("PHOTO"),
+    VIDEO("VIDEO"), PHOTO("PHOTO"),
     PORTRAIT("PORTRAIT"), HD("HD"), NIGHT("NIGHT")
 }
 
@@ -402,9 +405,16 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
         val mainId = camId(mainInfo) ?: return empty.copy(note = notes.toString())
         val mainCh = mgr.getCameraCharacteristics(mainId)
         val zs = mainInfo.zoomState.value
-        val mainMin = zs?.minZoomRatio ?: 1f
+        // Baca juga rentang zoom langsung dari Camera2: bila CameraX belum melapor (null), ultrawide tetap terdeteksi.
+        val zrLow = if (Build.VERSION.SDK_INT >= 30) {
+            mainCh.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower
+        } else null
+        val mainMin = min(zs?.minZoomRatio ?: 1f, zrLow ?: 1f)
         val mainMax = zs?.maxZoomRatio ?: 1f
-        notes.appendLine("Kamera utama id $mainId · zoom CameraX ${zl(mainMin)}–${zl(mainMax)}")
+        notes.appendLine(
+            "Kamera utama id $mainId · zoom CameraX ${zs?.let { zl(it.minZoomRatio) } ?: "?"}–${zl(mainMax)}" +
+                " · zoom Camera2 ${zrLow?.let { zl(it) } ?: "-"}"
+        )
 
         val lenses = mutableListOf(LensInfo(mainId, 1f, mainMax))
         val stops = sortedSetOf(1f)
@@ -462,7 +472,12 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
                     lenses.add(LensInfo(pid, snapped, 5f, mainId))
                 }
             }
-        } else {
+        }
+
+        // Kamera terpisah (ID sendiri di daftar CameraX). Dijalankan bila tidak ada logical camera,
+        // atau bila logical camera sudah dicek tetapi ultrawide belum ditemukan (banyak HP Xiaomi/Redmi
+        // menaruh ultrawide sebagai ID kamera terpisah).
+        if (phys.size < 2 || (!uwByZoom && lenses.none { it.factor < .95f })) {
             for (info in infos) {
                 val id = camId(info) ?: continue
                 if (id == mainId) continue
@@ -1126,7 +1141,7 @@ private fun stabilizedFrame(src: Bitmap, shift: Pair<Float, Float>): Bitmap {
     return out
 }
 
-// ───────────────────────── Cinematic (blur kedalaman ala titik fokus) ─────────────────────────
+// ───────────────────────── Blur kedalaman (dipakai Portrait sebagai cadangan) ─────────────────────────
 
 /** Blur latar di luar elips fokus. fx/fy = titik fokus (0..1), ap = indeks bukaan. */
 private fun cinematicBlur(src: Bitmap, fx: Float, fy: Float, ap: Int): Bitmap {
@@ -1159,7 +1174,7 @@ private fun cinematicBlur(src: Bitmap, fx: Float, fy: Float, ap: Int): Bitmap {
 
 /**
  * Portrait: orang dipisahkan dari latar memakai ML Kit Selfie Segmentation, latar di-blur sesuai bukaan (ap).
- * Bila tidak ada orang yang terdeteksi (atau segmentasi gagal) → jatuh ke blur titik-fokus ala Cinematic.
+ * Bila tidak ada orang yang terdeteksi (atau segmentasi gagal) → jatuh ke blur titik-fokus.
  * Harus dipanggil dari thread latar (menunggu hasil ML Kit).
  */
 private fun portraitBlur(src: Bitmap, fx: Float, fy: Float, ap: Int): Bitmap {
@@ -1453,6 +1468,9 @@ private fun LumaCameraApp() {
     var liveSupported by remember { mutableStateOf(true) }
     var focusLocked by remember { mutableStateOf(false) }
     var lastFocusPoint by remember { mutableStateOf<Pair<Float, Float>?>(null) }
+    // Kotak fokus kuning: posisi ketukan (px, koordinat preview) + penghitung agar animasi diulang tiap ketukan
+    var focusPoint by remember { mutableStateOf<Offset?>(null) }
+    var focusKey by remember { mutableIntStateOf(0) }
 
     var timerSec by remember { mutableIntStateOf(0) }
     var countdown by remember { mutableIntStateOf(0) }
@@ -1688,16 +1706,12 @@ private fun LumaCameraApp() {
                     else setAutoCancelDuration(3, TimeUnit.SECONDS)
                 }
                 .build()
-            val future = active.cameraControl.startFocusAndMetering(action)
-            future.addListener({
-                status = try {
-                    if (future.get().isFocusSuccessful) "FOCUS OK" else "FOCUS NOT CONFIRMED"
-                } catch (_: Exception) {
-                    "FOCUS UNAVAILABLE"
-                }
-            }, executor)
+            active.cameraControl.startFocusAndMetering(action)
             focusLocked = lock
             lastFocusPoint = x to y
+            // tampilkan kotak kuning di titik ketukan (animasi diulang tiap ketukan lewat focusKey)
+            focusPoint = Offset(x, y)
+            focusKey++
         } catch (_: Exception) {
             status = "FOCUS UNAVAILABLE"
         }
@@ -1885,6 +1899,7 @@ private fun LumaCameraApp() {
                 bound.cameraControl.enableTorch(false)
                 exposure = 0
                 focusLocked = false
+                focusPoint = null
                 status = ""
                 if (!snapshotShow) switching = false
             } catch (e: Exception) {
@@ -2017,21 +2032,16 @@ private fun LumaCameraApp() {
         }
     }
 
-    // Snapshot kecil preview: dipakai untuk blur bezel dan overlay blur Cinematic
+    // Snapshot kecil preview: dipakai untuk blur bezel.
     // Dijaga ringan: interval menyesuaikan kelas perangkat, berhenti saat zoom bergerak / memotret,
     // dan pengecilan bitmap dikerjakan di thread latar (bukan di main thread).
     LaunchedEffect(camera, glass, mode, ratio, isRecording, tier) {
         if (camera == null) return@LaunchedEffect
-        val needed = (glass && ratio != "9:16") || mode == ShootMode.CINEMATIC
+        val needed = glass && ratio != "9:16"
         val div = when (tier) {
             PerfTier.LOW -> 22
             PerfTier.MID -> 16
             PerfTier.HIGH -> 14
-        }
-        val cineMs = when (tier) {
-            PerfTier.LOW -> 220L
-            PerfTier.MID -> 140L
-            PerfTier.HIGH -> 90L
         }
         val bezelMs = when (tier) {
             PerfTier.LOW -> 700L
@@ -2056,7 +2066,7 @@ private fun LumaCameraApp() {
                     }
                 }
             }
-            delay(if (mode == ShootMode.CINEMATIC) cineMs else bezelMs)
+            delay(bezelMs)
         }
     }
 
@@ -2160,8 +2170,6 @@ private fun LumaCameraApp() {
                 val looked = renderLook(source, lookMatrix(flt, cfg))
                 source.recycle()
                 val finalBmp = when (shotMode) {
-                    ShootMode.CINEMATIC -> cinematicBlur(looked, focus.first, focus.second, ap)
-                        .also { looked.recycle() }
                     ShootMode.PORTRAIT -> portraitBlur(looked, focus.first, focus.second, ap)
                         .also { looked.recycle() }
                     else -> looked
@@ -2470,7 +2478,7 @@ private fun LumaCameraApp() {
                     val botInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
                     val previewH = maxWidth * 4f / 3f
                     // Bezel atas dibuat tipis (hanya muat top bar); sisa tinggi layar jadi area kontrol bawah
-                    // yang dibagi rata: preview → mode → shutter → tepi bawah berjarak sama.
+                    // yang dibagi rata: preview → shutter → mode → tepi bawah berjarak sama.
                     val previewTop = if (full) 0.dp else topInset + 52.dp
                     val bottomAreaH = (maxHeight - previewTop - previewH).coerceAtLeast(170.dp)
                     val fancyBlur = tier != PerfTier.LOW && Build.VERSION.SDK_INT >= 31
@@ -2520,7 +2528,7 @@ private fun LumaCameraApp() {
                                             onLongPress = { point ->
                                                 if (!menuOpen) {
                                                     haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    if (mode == ShootMode.CINEMATIC || mode == ShootMode.PORTRAIT) {
+                                                    if (mode == ShootMode.PORTRAIT) {
                                                         focusFrac = (point.x / size.width) to (point.y / size.height)
                                                     }
                                                     focusAt(point.x, point.y, true)
@@ -2530,7 +2538,7 @@ private fun LumaCameraApp() {
                                                 if (menuOpen) {
                                                     menuOpen = false
                                                 } else {
-                                                    if (mode == ShootMode.CINEMATIC || mode == ShootMode.PORTRAIT) {
+                                                    if (mode == ShootMode.PORTRAIT) {
                                                         focusFrac = (point.x / size.width) to (point.y / size.height)
                                                     }
                                                     focusAt(point.x, point.y, false)
@@ -2552,46 +2560,6 @@ private fun LumaCameraApp() {
                                 }
                             }
 
-                            // Cinematic: lapisan blur dengan lubang tajam di titik fokus (ketuk untuk pindah fokus)
-                            val cf = liveFrame
-                            if (mode == ShootMode.CINEMATIC && cf != null) {
-                                val cx by animateFloatAsState(
-                                    focusFrac.first, spring(dampingRatio = .8f, stiffness = 200f), label = "cx"
-                                )
-                                val cy by animateFloatAsState(
-                                    focusFrac.second, spring(dampingRatio = .8f, stiffness = 200f), label = "cy"
-                                )
-                                val rad = .26f + .12f * apertureIdx
-                                Image(
-                                    bitmap = cf.asImageBitmap(),
-                                    contentDescription = null,
-                                    contentScale = ContentScale.Crop,
-                                    colorFilter = bezelTint,
-                                    filterQuality = FilterQuality.High,
-                                    modifier = Modifier.fillMaxSize()
-                                        .graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }
-                                        .drawWithContent {
-                                            drawContent()
-                                            drawRect(
-                                                brush = Brush.radialGradient(
-                                                    colorStops = arrayOf(
-                                                        0f to Color.Black,
-                                                        .5f to Color.Black,
-                                                        1f to Color.Transparent
-                                                    ),
-                                                    center = Offset(size.width * cx, size.height * cy),
-                                                    radius = size.minDimension * rad * 1.7f
-                                                ),
-                                                blendMode = BlendMode.DstOut
-                                            )
-                                        }
-                                        .then(
-                                            if (fancyBlur) Modifier.blur((14 - 3 * apertureIdx).dp)
-                                            else Modifier
-                                        )
-                                )
-                            }
-
                             // snapshot frame terakhir: menutupi jeda saat pindah lensa
                             val snap = snapshot
                             if (snap != null && snapAlpha > .01f) {
@@ -2609,6 +2577,12 @@ private fun LumaCameraApp() {
                                         }
                                 )
                             }
+                        }
+
+                        // Kotak fokus kuning di titik ketukan (hilang sendiri; tetap tampil bila AE/AF dikunci)
+                        val fp = focusPoint
+                        if (fp != null && !menuOpen) {
+                            FocusSquare(fp, focusKey, focusLocked)
                         }
 
                         // Macro + zoom (tombol zoom mengikuti kemampuan lensa perangkat)
@@ -2652,10 +2626,12 @@ private fun LumaCameraApp() {
                                     .sorted()
                             }
 
-                            // Komposabel terpisah: hanya ia yang ikut berubah tiap frame saat zoom bergerak
+                            // Komposabel terpisah: hanya ia yang ikut berubah tiap frame saat zoom bergerak.
+                            // Hanya angka (tanpa gelembung kaca); bahasa Indonesia memakai koma: 0,6
                             ZoomStops(
                                 stops = stops,
                                 zoomValue = { zoomAnim.value },
+                                comma = !en,
                                 onTapStop = { f ->
                                     if (macroOn) {
                                         macroOn = false
@@ -2723,7 +2699,7 @@ private fun LumaCameraApp() {
                                 }) {
                                     Text("$quality · 30", color = IosYellow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                 }
-                                mode == ShootMode.CINEMATIC || mode == ShootMode.PORTRAIT -> GlassPill(Modifier, {
+                                mode == ShootMode.PORTRAIT -> GlassPill(Modifier, {
                                     apertureIdx = (apertureIdx + 1) % APERTURES.size
                                 }) {
                                     Text("ƒ ${APERTURES[apertureIdx]}", color = IosYellow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
@@ -2771,8 +2747,8 @@ private fun LumaCameraApp() {
                     }
 
                     // ===== BOTTOM CONTROLS =====
-                    // Mode 3:4  → area di bawah preview dibagi rata (SpaceEvenly): jarak preview→mode,
-                    //             mode→shutter, shutter→tepi bawah sama besar.
+                    // Urutan: shutter (thumbnail · shutter · flip) lalu selector mode DI BAWAH shutter.
+                    // Mode 3:4  → area di bawah preview dibagi rata (SpaceEvenly).
                     // Mode 9:16 → kontrol melayang di atas preview, menempel ke bawah dengan jarak tetap.
                     Column(
                         Modifier.align(Alignment.BottomCenter)
@@ -2785,23 +2761,6 @@ private fun LumaCameraApp() {
                         verticalArrangement = if (full) Arrangement.spacedBy(16.dp, Alignment.Bottom)
                         else Arrangement.SpaceEvenly
                     ) {
-                        // Selector mode ala iOS 26 — 3 mode terlihat sekaligus, geser untuk melihat mode lain
-                        ModeSelector(
-                            mode = mode,
-                            enabled = !isRecording && !busy,
-                            onSelect = { m ->
-                                if (m == ShootMode.VIDEO && !audioGranted) {
-                                    permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
-                                }
-                                if (m != mode && macroOn) {
-                                    macroOn = false
-                                    macroUsesCam = false
-                                }
-                                mode = m
-                            },
-                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)
-                        )
-
                         Row(
                             Modifier.fillMaxWidth().padding(horizontal = 28.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -2896,6 +2855,24 @@ private fun LumaCameraApp() {
                                 Icon(Icons.Default.Cameraswitch, null, tint = Color.White, modifier = Modifier.size(22.dp))
                             }
                         }
+
+                        // Selector mode ala iOS 26 — di bawah shutter, ukuran ringkas.
+                        // 3 mode terlihat sekaligus, geser untuk melihat mode lain.
+                        ModeSelector(
+                            mode = mode,
+                            enabled = !isRecording && !busy,
+                            onSelect = { m ->
+                                if (m == ShootMode.VIDEO && !audioGranted) {
+                                    permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+                                }
+                                if (m != mode && macroOn) {
+                                    macroOn = false
+                                    macroUsesCam = false
+                                }
+                                mode = m
+                            },
+                            modifier = Modifier.width(240.dp)
+                        )
                     }
 
                     // ===== OVERLAY: redup panel, kilatan flash, flash layar depan =====
@@ -3211,7 +3188,7 @@ private fun LumaCameraApp() {
                                         diagnosticsOpen = true
                                     }) { Text(tr("SCAN KOMPATIBILITAS PERANGKAT", "SCAN DEVICE COMPATIBILITY")) }
 
-                                    Text("Luma Camera v1.7", fontWeight = FontWeight.Bold)
+                                    Text("Luma Camera v1.8", fontWeight = FontWeight.Bold)
                                     Text("Developer: Oktaa", fontSize = 12.sp)
                                 }
                             },
@@ -3359,6 +3336,57 @@ private fun SettingSwitch(
 }
 
 /**
+ * Kotak fokus kuning ala kamera iPhone: muncul di titik ketukan dengan animasi mengecil,
+ * lalu memudar setelah ±1,5 detik. Bila AE/AF dikunci (tahan lama), kotak tetap tampil.
+ * `point` dalam piksel pada koordinat area preview.
+ */
+@Composable
+private fun FocusSquare(point: Offset, key: Int, locked: Boolean) {
+    val scale = remember { Animatable(1.35f) }
+    val alpha = remember { Animatable(1f) }
+    val lockedNow by rememberUpdatedState(locked)
+    val density = LocalDensity.current
+    val boxPx = with(density) { 78.dp.toPx() }
+
+    LaunchedEffect(key) {
+        alpha.snapTo(1f)
+        scale.snapTo(1.35f)
+        launch { scale.animateTo(1f, spring(dampingRatio = .55f, stiffness = 380f)) }
+        if (!lockedNow) {
+            delay(1500)
+            if (!lockedNow) alpha.animateTo(0f, tween(300))
+        }
+    }
+
+    Canvas(
+        Modifier
+            .offset { IntOffset((point.x - boxPx / 2f).roundToInt(), (point.y - boxPx / 2f).roundToInt()) }
+            .size(78.dp)
+            .graphicsLayer {
+                scaleX = scale.value
+                scaleY = scale.value
+                this.alpha = alpha.value
+            }
+    ) {
+        val sw = 1.6.dp.toPx()
+        val tick = 6.dp.toPx()
+        val half = sw / 2f
+        drawRoundRect(
+            color = IosYellow,
+            topLeft = Offset(half, half),
+            size = androidx.compose.ui.geometry.Size(size.width - sw, size.height - sw),
+            cornerRadius = CornerRadius(10.dp.toPx()),
+            style = Stroke(width = sw)
+        )
+        // tanda kecil di tengah tiap sisi (menghadap ke dalam)
+        drawLine(IosYellow, Offset(size.width / 2f, sw), Offset(size.width / 2f, sw + tick), sw)
+        drawLine(IosYellow, Offset(size.width / 2f, size.height - sw), Offset(size.width / 2f, size.height - sw - tick), sw)
+        drawLine(IosYellow, Offset(sw, size.height / 2f), Offset(sw + tick, size.height / 2f), sw)
+        drawLine(IosYellow, Offset(size.width - sw, size.height / 2f), Offset(size.width - sw - tick, size.height / 2f), sw)
+    }
+}
+
+/**
  * Selector mode ala iOS: hanya 3 mode terlihat sekaligus, mode terpilih selalu di tengah (gelembung kaca).
  * Geser ke kiri/kanan untuk memunculkan mode lain; saat dilepas, mode terdekat di-snap ke tengah dan dipilih.
  * Ketuk mode di sisi kiri/kanan untuk langsung pindah ke sana.
@@ -3376,7 +3404,7 @@ private fun ModeSelector(
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
 
-    BoxWithConstraints(modifier.height(50.dp)) {
+    BoxWithConstraints(modifier.height(38.dp)) {
         val totalPx = with(density) { maxWidth.toPx() }
         val itemPx = totalPx / visible
         val itemDp = maxWidth / visible
@@ -3468,7 +3496,7 @@ private fun ModeSelector(
                     Text(
                         m.title,
                         color = if (i == nearest) IosYellow else Color.White.copy(.85f),
-                        fontSize = 12.sp,
+                        fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         softWrap = false,
@@ -3480,11 +3508,16 @@ private fun ModeSelector(
     }
 }
 
-/** Tombol zoom (0.5 / 1 / 2 …). Membaca nilai zoom animasi di sini saja, bukan di composable induk. */
+/**
+ * Tombol zoom berupa ANGKA saja (0,6 · 1× · 2 · 3 · 5), tanpa gelembung/pil kaca.
+ * Angka terpilih berwarna kuning dengan lingkaran gelap tipis dan menampilkan nilai zoom saat ini.
+ * Membaca nilai zoom animasi di sini saja, bukan di composable induk.
+ */
 @Composable
 private fun ZoomStops(
     stops: List<Float>,
     zoomValue: () -> Float,
+    comma: Boolean,
     onTapStop: (Float) -> Unit,
     onDrag: (Float) -> Unit,
     modifier: Modifier = Modifier
@@ -3493,14 +3526,22 @@ private fun ZoomStops(
     val nearest = stops.minByOrNull { abs(it - z) } ?: 1f
     val drag by rememberUpdatedState(onDrag)
 
+    fun label(v: Float): String {
+        val s = if (abs(v - Math.round(v)) < .05f) "${Math.round(v)}"
+        else String.format(Locale.US, "%.1f", v)
+        return if (comma) s.replace('.', ',') else s
+    }
+
+    val shadow = androidx.compose.ui.text.TextStyle(
+        shadow = androidx.compose.ui.graphics.Shadow(Color.Black.copy(.65f), Offset(0f, 1f), 4f)
+    )
+
     Row(
         modifier
-            .liquidGlass(CircleShape)
             .pointerInput(Unit) {
                 detectHorizontalDragGestures { _, dragAmount -> drag(dragAmount) }
-            }
-            .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
+            },
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         stops.forEach { f ->
@@ -3514,14 +3555,17 @@ private fun ZoomStops(
                 Modifier.size(sz)
                     .bounceClick { onTapStop(f) }
                     .clip(CircleShape)
-                    .background(if (selected) Color(0x99000000) else Color.Transparent),
+                    .background(if (selected) Color(0x80000000) else Color.Transparent),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    if (selected) zl(z) + "×" else zl(f),
+                    if (selected) label(z) + "×" else label(f),
                     color = if (selected) IosYellow else Color.White,
-                    fontSize = if (selected) 12.sp else 11.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontSize = if (selected) 13.sp else 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    style = shadow
                 )
             }
         }
