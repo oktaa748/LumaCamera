@@ -626,6 +626,15 @@ private fun LumaCameraApp() {
 
     fun scanDiagnostics(): String {
         val c = camera2Characteristics
+        val detectedCameras = camera2Engine?.availableCameras().orEmpty()
+        val rearCameras = detectedCameras.filter {
+            it.facing == CameraCharacteristics.LENS_FACING_BACK
+        }
+        val physicalCameraIds = rearCameras.flatMap { it.physicalIds }.distinct()
+        val cameraInventory = rearCameras.joinToString(" | ") { camera ->
+            "ID ${camera.id}: ${camera.focalLengthsMm.joinToString(",") { "%.1f".format(Locale.US, it) } }mm" +
+                if (camera.physicalIds.isNotEmpty()) " [physical: ${camera.physicalIds.joinToString(",")}]" else ""
+        }.ifBlank { "No rear Camera2 IDs exposed" }
         val max = c?.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM) ?: 1f
         val logical = Build.VERSION.SDK_INT >= 28 &&
             c?.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
@@ -636,6 +645,9 @@ private fun LumaCameraApp() {
             Model: ${Build.MANUFACTURER} ${Build.MODEL}
             Camera2 zoom: ${minZoom}x – ${max}x
             Lensa belakang: ${if (logical) "logical multi-camera (HAL lens switching)" else "kamera aktif Camera2"}
+            Camera2 rear IDs: ${rearCameras.size}
+            Physical camera IDs: ${physicalCameraIds.joinToString(",").ifBlank { "not exposed" }}
+            Camera inventory: ${cameraInventory}
             Torch: ${if (c?.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true) "AVAILABLE" else "NOT DETECTED"}
             Photo flash: ${flashMode.label}
             Video quality: $quality
