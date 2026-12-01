@@ -3096,18 +3096,18 @@ private fun FocusSquare(
     onExposureChange: (Int) -> Unit
 ) {
     val scale = remember { Animatable(1.35f) }
-    val alpha = remember { Animatable(1f) }
+    val fadeAnim = remember { Animatable(1f) }
     val lockedNow by rememberUpdatedState(locked)
     val density = LocalDensity.current
     val boxPx = with(density) { 78.dp.toPx() }
 
     LaunchedEffect(key) {
-        alpha.snapTo(1f)
+        fadeAnim.snapTo(1f)
         scale.snapTo(1.35f)
         launch { scale.animateTo(1f, spring(dampingRatio = .55f, stiffness = 380f)) }
         if (!lockedNow) {
             delay(1500)
-            if (!lockedNow) alpha.animateTo(0f, tween(300))
+            if (!lockedNow) fadeAnim.animateTo(0f, tween(300))
         }
     }
 
@@ -3116,7 +3116,7 @@ private fun FocusSquare(
             IntOffset((point.x - boxPx / 2f).roundToInt(), (point.y - boxPx / 2f).roundToInt())
         }.width(132.dp).height(112.dp)
             .graphicsLayer {
-                alpha = alpha.value
+                alpha = fadeAnim.value
             }
     ) {
     Canvas(
