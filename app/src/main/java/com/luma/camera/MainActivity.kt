@@ -1843,8 +1843,10 @@ private fun LumaCameraApp() {
             val frames = ring.snapshot(markNs - 2_000_000_000L, markNs + 2_000_000_000L)
             val liveFilter = filter
             val liveConfig = activeConfig.validated()
+            var liveFailure = ""
             val bytes = withContext(Dispatchers.Default) {
                 if (frames.size < 32) {
+                    liveFailure = "BUFFER FRAME KURANG: ${frames.size}/32"
                     jpeg
                 } else {
                     val best = LivePhotoEngine.selectBestFrame(frames)
@@ -1859,11 +1861,13 @@ private fun LumaCameraApp() {
                         frames, ring.width, ring.height, ring.rotation, tmp, corrections
                     )
                     if (!ok || best == null) {
+                        liveFailure = if (!ok) "ENCODER GAGAL: ${LivePhotoEngine.lastError()}" else "FRAME FOTO TERBAIK TIDAK ADA"
                         tmp.delete()
                         jpeg
                     } else {
                         val raw = BitmapFactory.decodeByteArray(best.jpeg, 0, best.jpeg.size)
                         if (raw == null) {
+                            liveFailure = "FRAME FOTO TIDAK BISA DIBACA"
                             tmp.delete()
                             jpeg
                         } else {
@@ -1893,7 +1897,7 @@ private fun LumaCameraApp() {
             status = when {
                 uri == null -> "PHOTO PROCESS FAILED"
                 bytes.size > jpeg.size -> tr("FOTO LIVE TERSIMPAN", "LIVE PHOTO SAVED")
-                else -> tr("FOTO TERSIMPAN (LIVE GAGAL)", "PHOTO SAVED (LIVE FAILED)")
+                else -> "LIVE PHOTO FAILED — $liveFailure"
             }
         }
     }
@@ -2015,7 +2019,7 @@ private fun LumaCameraApp() {
                 screenFlash = true
                 delay(350)
             }
-            flashTarget = if (backFlash || frontFlash) .95f else .5f
+            flashTarget = if (frontFlash) .95f else if (backFlash) 0f else .5f
 
             val markNs = shutterMarkNs
             val shots = ArrayList<CapturedPhoto>()
