@@ -1914,8 +1914,11 @@ private fun LumaCameraApp() {
         scope.launch {
             busy = true
             if (backFlash) {
-                camera?.cameraControl?.enableTorch(true)   // nyala cepat agar AE menyesuaikan
-                delay(110)
+                // Flash pulse requested: LED ON 200 ms, OFF 100 ms, then expose.
+                camera?.cameraControl?.enableTorch(true)
+                delay(200)
+                camera?.cameraControl?.enableTorch(false)
+                delay(100)
             }
             if (frontFlash) {
                 screenFlash = true
@@ -1936,7 +1939,7 @@ private fun LumaCameraApp() {
                         // Anchor the motion clip to the actual still-capture callback, not the
                         // earlier shutter request (which can precede exposure by several frames).
                         if (i == 0) markNs = System.nanoTime()
-                        // frame sudah terambil → flash langsung dimatikan
+                        // Safety: keep the LED off after capture as well.
                         if (backFlash && !torch) camera?.cameraControl?.enableTorch(false)
                         screenFlash = false
                         val cp = captureOf(img)
