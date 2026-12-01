@@ -30,8 +30,8 @@ import kotlin.Pair;
  * and packages the MP4 as a Google Motion Photo JPEG.
  */
 public final class LivePhotoEngine {
-    public static final int FPS = 24;
-    private static final long BUFFER_NS = 4_600_000_000L;
+    public static final int FPS = 15;
+    private static final long BUFFER_NS = 6_500_000_000L;
     private static final long FRAME_INTERVAL_NS = 1_000_000_000L / FPS;
 
     private LivePhotoEngine() {}
