@@ -1917,15 +1917,18 @@ private fun LumaCameraApp() {
         scope.launch {
             busy = true
             if (backFlash) {
-                // Two-stage flash pulse: ON 200 ms → OFF 100 ms → ON 100 ms → OFF 100 ms → expose.
+                // Pre-flash, then two short pulses. Keep the second pulse ON through
+                // the actual sensor exposure; turn the LED off only after ImageProxy arrives.
                 camera?.cameraControl?.enableTorch(true)
                 delay(200)
                 camera?.cameraControl?.enableTorch(false)
                 delay(100)
                 camera?.cameraControl?.enableTorch(true)
-                delay(100)
+                delay(90)
                 camera?.cameraControl?.enableTorch(false)
                 delay(100)
+                camera?.cameraControl?.enableTorch(true)
+                delay(90)
             }
             if (frontFlash) {
                 screenFlash = true
@@ -1946,8 +1949,8 @@ private fun LumaCameraApp() {
                         // Anchor the motion clip to the actual still-capture callback, not the
                         // earlier shutter request (which can precede exposure by several frames).
                         if (i == 0) markNs = System.nanoTime()
-                        // Safety: keep the LED off after capture as well.
-                        if (backFlash && !torch) camera?.cameraControl?.enableTorch(false)
+                        // The image has completed exposure; now safely switch the LED off.
+                        if (backFlash) camera?.cameraControl?.enableTorch(false)
                         screenFlash = false
                         val cp = captureOf(img)
                         img.close()
@@ -1955,7 +1958,7 @@ private fun LumaCameraApp() {
                     }
 
                     override fun onError(exception: ImageCaptureException) {
-                        if (backFlash && !torch) camera?.cameraControl?.enableTorch(false)
+                        if (backFlash) camera?.cameraControl?.enableTorch(false)
                         screenFlash = false
                         errorCode = exception.imageCaptureError
                         done.complete(null)
