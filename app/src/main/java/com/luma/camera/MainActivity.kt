@@ -338,19 +338,7 @@ private fun camId(info: CameraInfo): String? = try {
     null
 }
 
-private fun eqFocal(ch: CameraCharacteristics): Float? {
-    val f = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
-    val s = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
-    val d = Math.hypot(s.width.toDouble(), s.height.toDouble()).toFloat()
-    return if (d > 0f) f * 43.27f / d else null
-}
 
-private fun megapixels(ch: CameraCharacteristics): Float {
-    val px = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE) ?: return 0f
-    return px.width * px.height / 1_000_000f
-}
-
-/** Memanggil setter boolean milik builder CameraX lewat refleksi: aman dikompilasi di versi CameraX berapa pun. */
 private fun setBoolSafe(target: Any, method: String, value: Boolean): Boolean = try {
     target.javaClass.getMethod(method, java.lang.Boolean.TYPE).invoke(target, value)
     true
@@ -428,7 +416,7 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
             notes.appendLine("Ultrawide: lewat zoom di bawah 1x (aktif)")
         }
 
-        val mainEq = eqFocal(mainCh)
+        val mainEq = Camera2Diagnostics.equivalentFocalLength(mainCh)
         if (mainEq == null) {
             notes.appendLine("Focal length kamera utama tidak terbaca → lensa fisik tidak bisa dibandingkan")
             return LensPlan(lenses, stops.toList(), null, notes.toString())
@@ -449,7 +437,7 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
                     notes.appendLine("Fisik $pid: karakteristik tidak bisa dibaca aplikasi (dikunci sistem)")
                     continue
                 }
-                val eq = eqFocal(ch)
+                val eq = Camera2Diagnostics.equivalentFocalLength(ch)
                 if (eq == null) {
                     notes.appendLine("Fisik $pid: focal length tidak terbaca")
                     continue
@@ -457,13 +445,13 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
                 val f = eq / mainEq
                 val snapped = Math.round(f * 10f) / 10f
                 val minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-                notes.appendLine("Fisik $pid: ${zl(snapped)}x · ${String.format(Locale.US, "%.0f", megapixels(ch))}MP")
+                notes.appendLine("Fisik $pid: ${zl(snapped)}x · ${String.format(Locale.US, "%.0f", Camera2Diagnostics.megapixels(ch))}MP")
                 // kamera macro khusus: resolusi kecil, fokus sangat dekat (≥ 8 dioptri ≈ ≤ 12 cm)
-                if (macro == null && canPhysical && minFocus >= 8f && megapixels(ch) <= 5.5f && f in .7f..2.6f) {
+                if (macro == null && canPhysical && minFocus >= 8f && Camera2Diagnostics.megapixels(ch) <= 5.5f && f in .7f..2.6f) {
                     macro = LensInfo(pid, 1f, 1f, mainId)
                     continue
                 }
-                if (f in .85f..1.4f || megapixels(ch) < 5f) continue
+                if (f in .85f..1.4f || Camera2Diagnostics.megapixels(ch) < 5f) continue
                 stops.add(snapped)
                 // ultrawide yang benar-benar TIDAK terjangkau lewat zoom ratio → buka lensa fisiknya
                 if (f < 1f && !uwByZoom && canPhysical &&
@@ -487,16 +475,16 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
                     continue
                 }
                 if (ch.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
-                val eq = eqFocal(ch) ?: continue
+                val eq = Camera2Diagnostics.equivalentFocalLength(ch) ?: continue
                 val f = eq / mainEq
                 val snapped = Math.round(f * 10f) / 10f
                 val minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-                notes.appendLine("Kamera terpisah id $id: ${zl(snapped)}x · ${String.format(Locale.US, "%.0f", megapixels(ch))}MP")
-                if (macro == null && minFocus >= 8f && megapixels(ch) <= 5.5f && f in .7f..2.6f) {
+                notes.appendLine("Kamera terpisah id $id: ${zl(snapped)}x · ${String.format(Locale.US, "%.0f", Camera2Diagnostics.megapixels(ch))}MP")
+                if (macro == null && minFocus >= 8f && Camera2Diagnostics.megapixels(ch) <= 5.5f && f in .7f..2.6f) {
                     macro = LensInfo(id, 1f, info.zoomState.value?.maxZoomRatio ?: 1f)
                     continue
                 }
-                if (f in .85f..1.4f || megapixels(ch) < 5f) continue
+                if (f in .85f..1.4f || Camera2Diagnostics.megapixels(ch) < 5f) continue
                 if (lenses.none { abs(it.factor - snapped) < .15f }) {
                     lenses.add(LensInfo(id, snapped, info.zoomState.value?.maxZoomRatio ?: 1f))
                     stops.add(snapped)
@@ -525,60 +513,6 @@ private fun pickLens(lenses: List<LensInfo>, z: Float, cur: LensInfo): LensInfo 
     return best
 }
 
-private fun dumpCameras(context: Context): String {
-    val sb = StringBuilder()
-    try {
-        val mgr = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
-        val ids = mgr.cameraIdList
-        sb.appendLine("DUMB ID RAW · Camera2 IDs: ${ids.size}")
-        sb.appendLine("Daftar ID: ${ids.joinToString(",").ifEmpty { "-" }}")
-        for (id in ids) {
-            val ch = mgr.getCameraCharacteristics(id)
-            val face = when (ch.get(CameraCharacteristics.LENS_FACING)) {
-                CameraCharacteristics.LENS_FACING_BACK -> "BACK"
-                CameraCharacteristics.LENS_FACING_FRONT -> "FRONT"
-                else -> "EXTERNAL/UNKNOWN"
-            }
-            val level = when (ch.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
-                else -> "UNKNOWN"
-            }
-            val zr = if (Build.VERSION.SDK_INT >= 30) ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
-            val phys = if (Build.VERSION.SDK_INT >= 28) ch.physicalCameraIds.toList() else emptyList()
-            val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
-            val logical = Build.VERSION.SDK_INT >= 28 &&
-                caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
-            val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                ?.joinToString("/") { String.format(Locale.US, "%.2f", it) } ?: "-"
-            val sensor = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-            val pixels = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
-            val minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-            val eq = eqFocal(ch)?.let { String.format(Locale.US, "%.1fmm", it) } ?: "?"
-            sb.appendLine("ID=$id · $face · $level · eq=$eq · focal=$focal")
-            sb.appendLine("  logicalMultiCamera=$logical · zoom=${zr?.lower ?: "-"}–${zr?.upper ?: "-"}")
-            sb.appendLine("  sensor=${sensor?.width ?: "-"}x${sensor?.height ?: "-"}mm · pixels=${pixels?.width ?: "-"}x${pixels?.height ?: "-"} · minFocus=$minFocus")
-            sb.appendLine("  physicalCameraIds=${if (phys.isEmpty()) "[]" else phys.joinToString(prefix = "[", postfix = "]")}")
-            for (p in phys) {
-                try {
-                    val pc = mgr.getCameraCharacteristics(p)
-                    val peq = eqFocal(pc)?.let { String.format(Locale.US, "%.1fmm", it) } ?: "?"
-                    val pf = pc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                        ?.joinToString("/") { String.format(Locale.US, "%.2f", it) } ?: "-"
-                    sb.appendLine("    PHYSICAL ID=$p · eq=$peq · focal=$pf · ${String.format(Locale.US, "%.1f", megapixels(pc))}MP")
-                } catch (e: Exception) {
-                    sb.appendLine("    PHYSICAL ID=$p · unreadable=${e.javaClass.simpleName}")
-                }
-            }
-        }
-    } catch (e: Exception) {
-        sb.appendLine("DUMB ID gagal: ${e.javaClass.simpleName}: ${e.message}")
-    }
-    return sb.toString()
-}
 
 // ───────────────────────── Stabilizer & kualitas video ─────────────────────────
 
@@ -2097,7 +2031,7 @@ private fun LumaCameraApp() {
             LIVE: ${if (liveSupported) "didukung" else "tidak didukung"}
 
             DETEKSI LENSA (alasan ultrawide muncul / tidak)
-        """.trimIndent() + "\n" + lensNote + "\nDAFTAR KAMERA (Camera2)\n" + dumpCameras(context)
+        """.trimIndent() + "\n" + lensNote + "\nDAFTAR KAMERA (Camera2)\n" + Camera2Diagnostics.dumpCameras(context)
     }
 
     fun insertJpeg(bytes: ByteArray): android.net.Uri? {
