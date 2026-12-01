@@ -166,6 +166,8 @@ public final class LivePhotoEngine {
             muxer.setOrientationHint(rotation);
             MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
             long frameUs = 1_000_000L / FPS;
+            long firstFrameNs = frames.isEmpty() ? 0L : frames.get(0).tNs;
+            long previousPtsUs = -1L;
             int track = -1, index = 0;
             boolean inputDone = false, outputDone = false;
 
@@ -174,7 +176,8 @@ public final class LivePhotoEngine {
                     int inputIndex = codec.dequeueInputBuffer(10_000);
                     if (inputIndex >= 0) {
                         if (index >= frames.size()) {
-                            codec.queueInputBuffer(inputIndex, 0, 0, index * frameUs,
+                            long endPtsUs = Math.max(0L, previousPtsUs + frameUs);
+                            codec.queueInputBuffer(inputIndex, 0, 0, endPtsUs,
                                     MediaCodec.BUFFER_FLAG_END_OF_STREAM);
                             inputDone = true;
                         } else {
@@ -197,8 +200,13 @@ public final class LivePhotoEngine {
                             fillYuv(inputImage, use);
                             if (use != bitmap) use.recycle();
                             bitmap.recycle();
+                            // Preserve real capture intervals. A fixed index/FPS timestamp compresses
+                            // dropped or delayed analysis frames and makes the Live Photo play too fast.
+                            long ptsUs = Math.max(previousPtsUs + 1L,
+                                    Math.max(0L, (frame.tNs - firstFrameNs) / 1_000L));
                             codec.queueInputBuffer(inputIndex, 0, width * height * 3 / 2,
-                                    index * frameUs, 0);
+                                    ptsUs, 0);
+                            previousPtsUs = ptsUs;
                             index++;
                         }
                     }
