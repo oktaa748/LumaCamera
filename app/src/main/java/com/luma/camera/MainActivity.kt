@@ -158,7 +158,6 @@ private val LumaGold = Color(0xFFD9B64D)
 private val LumaDarkText = Color(0xFF20232A)
 private val IosYellow = Color(0xFFFFD60A)
 
-private const val LIVE_FPS = 15
 
 private fun stamp(): String =
     SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
@@ -271,6 +270,9 @@ private enum class PhotoFilter(val title: String, val matrix: FloatArray) {
     ORIGINAL("Original", floatArrayOf(
         1f,0f,0f,0f,0f, 0f,1f,0f,0f,0f, 0f,0f,1f,0f,0f, 0f,0f,0f,1f,0f
     )),
+    // Subtle computational-photography inspired profiles; applied identically to preview and saved JPEG.
+    IPHONE_NATURAL("iPhone Natural", styleMatrix(1.04f, 1.025f, warm = .28f, lift = 2f)),
+    IPHONE_VIVID("iPhone Vivid", styleMatrix(1.12f, 1.04f, warm = .18f, lift = 1f)),
     VIVID("Vivid", styleMatrix(1.30f, 1.06f)),
     VIVID_WARM("Vivid Warm", styleMatrix(1.28f, 1.05f, warm = 1f)),
     VIVID_COOL("Vivid Cool", styleMatrix(1.28f, 1.05f, warm = -1f)),
@@ -338,19 +340,33 @@ private fun camId(info: CameraInfo): String? = try {
     null
 }
 
-private fun eqFocal(ch: CameraCharacteristics): Float? {
-    val f = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull() ?: return null
-    val s = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE) ?: return null
-    val d = Math.hypot(s.width.toDouble(), s.height.toDouble()).toFloat()
-    return if (d > 0f) f * 43.27f / d else null
+/**
+ * Set the rear LED torch strength when the device exposes Camera2 strength control.
+ * Returns false on unsupported devices so callers can use a conservative fallback.
+ */
+@OptIn(ExperimentalCamera2Interop::class)
+private fun setTorchStrengthPercent(context: Context, info: CameraInfo?, percent: Int): Boolean {
+    if (Build.VERSION.SDK_INT < 33 || info == null) return false
+    return try {
+        val id = Camera2CameraInfo.from(info).cameraId
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+        val characteristics = manager.getCameraCharacteristics(id)
+        val keyField = CameraCharacteristics::class.java
+            .getField("FLASH_INFO_STRENGTH_MAXIMUM_LEVEL")
+        @Suppress("UNCHECKED_CAST")
+        val key = keyField.get(null) as CameraCharacteristics.Key<Int>
+        val maximum = characteristics.get(key) ?: return false
+        if (maximum <= 1) return false
+        val level = (1f + (maximum - 1) * (percent.coerceIn(1, 100) / 100f))
+            .roundToInt().coerceIn(1, maximum)
+        manager.turnOnTorchWithStrengthLevel(id, level)
+        true
+    } catch (_: Throwable) {
+        false
+    }
 }
 
-private fun megapixels(ch: CameraCharacteristics): Float {
-    val px = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE) ?: return 0f
-    return px.width * px.height / 1_000_000f
-}
 
-/** Memanggil setter boolean milik builder CameraX lewat refleksi: aman dikompilasi di versi CameraX berapa pun. */
 private fun setBoolSafe(target: Any, method: String, value: Boolean): Boolean = try {
     target.javaClass.getMethod(method, java.lang.Boolean.TYPE).invoke(target, value)
     true
@@ -428,7 +444,7 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
             notes.appendLine("Ultrawide: lewat zoom di bawah 1x (aktif)")
         }
 
-        val mainEq = eqFocal(mainCh)
+        val mainEq = Camera2Diagnostics.equivalentFocalLength(mainCh)
         if (mainEq == null) {
             notes.appendLine("Focal length kamera utama tidak terbaca → lensa fisik tidak bisa dibandingkan")
             return LensPlan(lenses, stops.toList(), null, notes.toString())
@@ -449,7 +465,7 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
                     notes.appendLine("Fisik $pid: karakteristik tidak bisa dibaca aplikasi (dikunci sistem)")
                     continue
                 }
-                val eq = eqFocal(ch)
+                val eq = Camera2Diagnostics.equivalentFocalLength(ch)
                 if (eq == null) {
                     notes.appendLine("Fisik $pid: focal length tidak terbaca")
                     continue
@@ -457,13 +473,13 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
                 val f = eq / mainEq
                 val snapped = Math.round(f * 10f) / 10f
                 val minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-                notes.appendLine("Fisik $pid: ${zl(snapped)}x · ${String.format(Locale.US, "%.0f", megapixels(ch))}MP")
+                notes.appendLine("Fisik $pid: ${zl(snapped)}x · ${String.format(Locale.US, "%.0f", Camera2Diagnostics.megapixels(ch))}MP")
                 // kamera macro khusus: resolusi kecil, fokus sangat dekat (≥ 8 dioptri ≈ ≤ 12 cm)
-                if (macro == null && canPhysical && minFocus >= 8f && megapixels(ch) <= 5.5f && f in .7f..2.6f) {
+                if (macro == null && canPhysical && minFocus >= 8f && Camera2Diagnostics.megapixels(ch) <= 5.5f && f in .7f..2.6f) {
                     macro = LensInfo(pid, 1f, 1f, mainId)
                     continue
                 }
-                if (f in .85f..1.4f || megapixels(ch) < 5f) continue
+                if (f in .85f..1.4f || Camera2Diagnostics.megapixels(ch) < 5f) continue
                 stops.add(snapped)
                 // ultrawide yang benar-benar TIDAK terjangkau lewat zoom ratio → buka lensa fisiknya
                 if (f < 1f && !uwByZoom && canPhysical &&
@@ -487,16 +503,16 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
                     continue
                 }
                 if (ch.get(CameraCharacteristics.LENS_FACING) != CameraCharacteristics.LENS_FACING_BACK) continue
-                val eq = eqFocal(ch) ?: continue
+                val eq = Camera2Diagnostics.equivalentFocalLength(ch) ?: continue
                 val f = eq / mainEq
                 val snapped = Math.round(f * 10f) / 10f
                 val minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-                notes.appendLine("Kamera terpisah id $id: ${zl(snapped)}x · ${String.format(Locale.US, "%.0f", megapixels(ch))}MP")
-                if (macro == null && minFocus >= 8f && megapixels(ch) <= 5.5f && f in .7f..2.6f) {
+                notes.appendLine("Kamera terpisah id $id: ${zl(snapped)}x · ${String.format(Locale.US, "%.0f", Camera2Diagnostics.megapixels(ch))}MP")
+                if (macro == null && minFocus >= 8f && Camera2Diagnostics.megapixels(ch) <= 5.5f && f in .7f..2.6f) {
                     macro = LensInfo(id, 1f, info.zoomState.value?.maxZoomRatio ?: 1f)
                     continue
                 }
-                if (f in .85f..1.4f || megapixels(ch) < 5f) continue
+                if (f in .85f..1.4f || Camera2Diagnostics.megapixels(ch) < 5f) continue
                 if (lenses.none { abs(it.factor - snapped) < .15f }) {
                     lenses.add(LensInfo(id, snapped, info.zoomState.value?.maxZoomRatio ?: 1f))
                     stops.add(snapped)
@@ -525,60 +541,6 @@ private fun pickLens(lenses: List<LensInfo>, z: Float, cur: LensInfo): LensInfo 
     return best
 }
 
-private fun dumpCameras(context: Context): String {
-    val sb = StringBuilder()
-    try {
-        val mgr = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
-        val ids = mgr.cameraIdList
-        sb.appendLine("DUMB ID RAW · Camera2 IDs: ${ids.size}")
-        sb.appendLine("Daftar ID: ${ids.joinToString(",").ifEmpty { "-" }}")
-        for (id in ids) {
-            val ch = mgr.getCameraCharacteristics(id)
-            val face = when (ch.get(CameraCharacteristics.LENS_FACING)) {
-                CameraCharacteristics.LENS_FACING_BACK -> "BACK"
-                CameraCharacteristics.LENS_FACING_FRONT -> "FRONT"
-                else -> "EXTERNAL/UNKNOWN"
-            }
-            val level = when (ch.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
-                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
-                else -> "UNKNOWN"
-            }
-            val zr = if (Build.VERSION.SDK_INT >= 30) ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
-            val phys = if (Build.VERSION.SDK_INT >= 28) ch.physicalCameraIds.toList() else emptyList()
-            val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
-            val logical = Build.VERSION.SDK_INT >= 28 &&
-                caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
-            val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                ?.joinToString("/") { String.format(Locale.US, "%.2f", it) } ?: "-"
-            val sensor = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
-            val pixels = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
-            val minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
-            val eq = eqFocal(ch)?.let { String.format(Locale.US, "%.1fmm", it) } ?: "?"
-            sb.appendLine("ID=$id · $face · $level · eq=$eq · focal=$focal")
-            sb.appendLine("  logicalMultiCamera=$logical · zoom=${zr?.lower ?: "-"}–${zr?.upper ?: "-"}")
-            sb.appendLine("  sensor=${sensor?.width ?: "-"}x${sensor?.height ?: "-"}mm · pixels=${pixels?.width ?: "-"}x${pixels?.height ?: "-"} · minFocus=$minFocus")
-            sb.appendLine("  physicalCameraIds=${if (phys.isEmpty()) "[]" else phys.joinToString(prefix = "[", postfix = "]")}")
-            for (p in phys) {
-                try {
-                    val pc = mgr.getCameraCharacteristics(p)
-                    val peq = eqFocal(pc)?.let { String.format(Locale.US, "%.1fmm", it) } ?: "?"
-                    val pf = pc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
-                        ?.joinToString("/") { String.format(Locale.US, "%.2f", it) } ?: "-"
-                    sb.appendLine("    PHYSICAL ID=$p · eq=$peq · focal=$pf · ${String.format(Locale.US, "%.1f", megapixels(pc))}MP")
-                } catch (e: Exception) {
-                    sb.appendLine("    PHYSICAL ID=$p · unreadable=${e.javaClass.simpleName}")
-                }
-            }
-        }
-    } catch (e: Exception) {
-        sb.appendLine("DUMB ID gagal: ${e.javaClass.simpleName}: ${e.message}")
-    }
-    return sb.toString()
-}
 
 // ───────────────────────── Stabilizer & kualitas video ─────────────────────────
 
@@ -675,213 +637,7 @@ private fun qualityOf(label: String): Quality = when (label) {
     else -> Quality.FHD
 }
 
-// ───────────────────────── Motion Photo (sebelum + sesudah shutter) ─────────────────────────
-
-/** Buffer cincin berisi ±5 detik frame (JPEG kecil, ~15 fps) dari ImageAnalysis. */
-private class FrameRing {
-    class Frame(val tNs: Long, val jpeg: ByteArray)
-
-    private val frames = ArrayDeque<Frame>()
-    @Volatile var w = 0
-    @Volatile var h = 0
-    @Volatile var rotation = 0
-    private var lastNs = 0L
-
-    fun onFrame(img: ImageProxy) {
-        val now = System.nanoTime()
-        if (now - lastNs < 1_000_000_000L / LIVE_FPS - 4_000_000L) return
-        lastNs = now
-        try {
-            val nv21 = yuvToNv21(img)
-            val out = ByteArrayOutputStream(90_000)
-            YuvImage(nv21, ImageFormat.NV21, img.width, img.height, null)
-                .compressToJpeg(Rect(0, 0, img.width, img.height), 70, out)
-            w = img.width
-            h = img.height
-            rotation = img.imageInfo.rotationDegrees
-            synchronized(frames) {
-                frames.addLast(Frame(now, out.toByteArray()))
-                while (frames.isNotEmpty() && now - frames.first().tNs > 5_000_000_000L) frames.removeFirst()
-            }
-        } catch (_: Exception) {
-        }
-    }
-
-    fun count(): Int = synchronized(frames) { frames.size }
-
-    fun snapshot(fromNs: Long, toNs: Long): List<Frame> =
-        synchronized(frames) { frames.filter { it.tNs in fromNs..toNs } }
-}
-
-private fun yuvToNv21(img: ImageProxy): ByteArray {
-    val w = img.width
-    val h = img.height
-    val out = ByteArray(w * h * 3 / 2)
-    val yP = img.planes[0]
-    val uP = img.planes[1]
-    val vP = img.planes[2]
-    val yB = yP.buffer
-    val uB = uP.buffer
-    val vB = vP.buffer
-    var pos = 0
-    for (r in 0 until h) {
-        yB.position(r * yP.rowStride)
-        yB.get(out, pos, w)
-        pos += w
-    }
-    for (r in 0 until h / 2) {
-        for (c in 0 until w / 2) {
-            out[pos++] = vB.get(r * vP.rowStride + c * vP.pixelStride)
-            out[pos++] = uB.get(r * uP.rowStride + c * uP.pixelStride)
-        }
-    }
-    return out
-}
-
-private fun fillYuv(image: android.media.Image, bmp: Bitmap) {
-    val w = bmp.width
-    val h = bmp.height
-    val px = IntArray(w * h)
-    bmp.getPixels(px, 0, w, 0, 0, w, h)
-    val yP = image.planes[0]
-    val uP = image.planes[1]
-    val vP = image.planes[2]
-    val yB = yP.buffer
-    val uB = uP.buffer
-    val vB = vP.buffer
-    for (y in 0 until h) {
-        for (x in 0 until w) {
-            val c = px[y * w + x]
-            val r = (c shr 16) and 255
-            val g = (c shr 8) and 255
-            val b = c and 255
-            yB.put(y * yP.rowStride + x * yP.pixelStride,
-                (((66 * r + 129 * g + 25 * b + 128) shr 8) + 16).coerceIn(0, 255).toByte())
-            if (y % 2 == 0 && x % 2 == 0) {
-                val ci = y / 2
-                val cj = x / 2
-                uB.put(ci * uP.rowStride + cj * uP.pixelStride,
-                    (((-38 * r - 74 * g + 112 * b + 128) shr 8) + 128).coerceIn(0, 255).toByte())
-                vB.put(ci * vP.rowStride + cj * vP.pixelStride,
-                    (((112 * r - 94 * g - 18 * b + 128) shr 8) + 128).coerceIn(0, 255).toByte())
-            }
-        }
-    }
-}
-
-private fun encodeFramesToMp4(
-    frames: List<FrameRing.Frame>, w: Int, h: Int, rotation: Int, out: File,
-    corrections: List<Pair<Float, Float>>? = null
-): Boolean {
-    var codec: MediaCodec? = null
-    var muxer: MediaMuxer? = null
-    var started = false
-    try {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
-            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            setInteger(MediaFormat.KEY_BIT_RATE, 5_000_000)
-            setInteger(MediaFormat.KEY_FRAME_RATE, LIVE_FPS)
-            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-        }
-        val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-        codec = enc
-        enc.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-        enc.start()
-        val mux = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
-        muxer = mux
-        mux.setOrientationHint(rotation)
-
-        val info = MediaCodec.BufferInfo()
-        val frameUs = 1_000_000L / LIVE_FPS
-        var track = -1
-        var idx = 0
-        var inDone = false
-        var outDone = false
-        while (!outDone) {
-            if (!inDone) {
-                val ii = enc.dequeueInputBuffer(10_000)
-                if (ii >= 0) {
-                    if (idx >= frames.size) {
-                        enc.queueInputBuffer(ii, 0, 0, idx * frameUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        inDone = true
-                    } else {
-                        val jpg = frames[idx].jpeg
-                        val bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.size)
-                        val img = enc.getInputImage(ii)
-                        val shift = corrections?.getOrNull(idx)
-                        val use = if (bmp != null && shift != null && bmp.width == w && bmp.height == h) {
-                            try {
-                                stabilizedFrame(bmp, shift)
-                            } catch (_: Throwable) {
-                                bmp
-                            }
-                        } else bmp
-                        if (use != null && img != null && use.width == w && use.height == h) fillYuv(img, use)
-                        if (use !== bmp) use?.recycle()
-                        bmp?.recycle()
-                        enc.queueInputBuffer(ii, 0, w * h * 3 / 2, idx * frameUs, 0)
-                        idx++
-                    }
-                }
-            }
-            val oi = enc.dequeueOutputBuffer(info, 10_000)
-            if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                track = mux.addTrack(enc.outputFormat)
-                mux.start()
-                started = true
-            } else if (oi >= 0) {
-                val buf = enc.getOutputBuffer(oi)
-                if (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) info.size = 0
-                if (buf != null && info.size > 0 && started) {
-                    buf.position(info.offset)
-                    buf.limit(info.offset + info.size)
-                    mux.writeSampleData(track, buf, info)
-                }
-                enc.releaseOutputBuffer(oi, false)
-                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outDone = true
-            }
-        }
-        return started
-    } catch (_: Exception) {
-        return false
-    } finally {
-        try { codec?.stop() } catch (_: Exception) {}
-        try { codec?.release() } catch (_: Exception) {}
-        try { if (started) muxer?.stop() } catch (_: Exception) {}
-        try { muxer?.release() } catch (_: Exception) {}
-    }
-}
-
-/** JPEG + XMP (Google Motion Photo / MicroVideo) + MP4 ditempel di akhir file. */
-private fun buildMotionPhoto(jpeg: ByteArray, mp4: ByteArray, presentationUs: Long): ByteArray {
-    val xmp = """<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
-<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"><rdf:Description rdf:about="" xmlns:GCamera="http://ns.google.com/photos/1.0/camera/" xmlns:Container="http://ns.google.com/photos/1.0/container/" xmlns:Item="http://ns.google.com/photos/1.0/container/item/" GCamera:MotionPhoto="1" GCamera:MotionPhotoVersion="1" GCamera:MotionPhotoPresentationTimestampUs="$presentationUs" GCamera:MicroVideo="1" GCamera:MicroVideoVersion="1" GCamera:MicroVideoOffset="${mp4.size}" GCamera:MicroVideoPresentationTimestampUs="$presentationUs"><Container:Directory><rdf:Seq><rdf:li rdf:parseType="Resource"><Container:Item Item:Mime="image/jpeg" Item:Semantic="Primary" Item:Length="0" Item:Padding="0"/></rdf:li><rdf:li rdf:parseType="Resource"><Container:Item Item:Mime="video/mp4" Item:Semantic="MotionPhoto" Item:Length="${mp4.size}" Item:Padding="0"/></rdf:li></rdf:Seq></Container:Directory></rdf:Description></rdf:RDF></x:xmpmeta>
-<?xpacket end="w"?>"""
-    val header = "http://ns.adobe.com/xap/1.0/\u0000".toByteArray(Charsets.ISO_8859_1)
-    val xmpBytes = xmp.toByteArray(Charsets.UTF_8)
-    val segLen = 2 + header.size + xmpBytes.size
-
-    // sisipkan setelah segmen APP0 / APP1(Exif) di awal file
-    var at = 2
-    while (at + 4 < jpeg.size && (jpeg[at].toInt() and 0xFF) == 0xFF) {
-        val marker = jpeg[at + 1].toInt() and 0xFF
-        if (marker != 0xE0 && marker != 0xE1) break
-        val len = ((jpeg[at + 2].toInt() and 0xFF) shl 8) or (jpeg[at + 3].toInt() and 0xFF)
-        at += 2 + len
-    }
-
-    val out = ByteArrayOutputStream(jpeg.size + mp4.size + segLen + 4)
-    out.write(jpeg, 0, at)
-    out.write(0xFF)
-    out.write(0xE1)
-    out.write((segLen shr 8) and 0xFF)
-    out.write(segLen and 0xFF)
-    out.write(header)
-    out.write(xmpBytes)
-    out.write(jpeg, at, jpeg.size - at)
-    out.write(mp4)
-    return out.toByteArray()
-}
+// Live Photo capture, AVC encoding, and Motion Photo packaging live in LivePhotoEngine.java.
 
 // ───────────────────────── Performa perangkat ─────────────────────────
 
@@ -1080,66 +836,7 @@ private fun stackNight(frames: List<Bitmap>, strength: Float): Bitmap {
     return out
 }
 
-// ───────────────────────── Stabilisasi digital untuk Foto Live ─────────────────────────
-
-private const val STAB_ZOOM = 1.07f
-
-/**
- * Meredam getaran tangan pada klip foto live: gerakan antar-frame diukur, jalurnya dihaluskan,
- * lalu tiap frame digeser sebesar selisihnya (dengan crop 7% supaya tepi tidak terlihat).
- * Hasil: daftar koreksi (px pada resolusi frame) untuk tiap frame.
- */
-private fun stabilizationPath(frames: List<FrameRing.Frame>, frameW: Int, frameH: Int): List<Pair<Float, Float>> {
-    val n = frames.size
-    val zero = List(n) { 0f to 0f }
-    if (n < 4) return zero
-    val coarse = ArrayList<Gray>(n)
-    val fine = ArrayList<Gray>(n)
-    for (f in frames) {
-        val o = BitmapFactory.Options().apply { inSampleSize = 2 }
-        val b = BitmapFactory.decodeByteArray(f.jpeg, 0, f.jpeg.size, o) ?: return zero
-        coarse.add(grayOf(b, 90))
-        fine.add(grayOf(b, 180))
-        b.recycle()
-    }
-    val px = FloatArray(n)
-    val py = FloatArray(n)
-    for (i in 1 until n) {
-        val c = searchShift(coarse[i - 1], coarse[i], 0, 0, 6, 1)
-        val f = searchShift(fine[i - 1], fine[i], c.first * 2, c.second * 2, 2, 1)
-        px[i] = px[i - 1] + f.first
-        py[i] = py[i - 1] + f.second
-    }
-    val k = frameW / 180f
-    val limit = (STAB_ZOOM - 1f) / 2f * min(frameW, frameH) * .9f
-    val win = 7
-    return List(n) { i ->
-        val a = max(0, i - win)
-        val b = min(n - 1, i + win)
-        var sx = 0f
-        var sy = 0f
-        for (j in a..b) {
-            sx += px[j]
-            sy += py[j]
-        }
-        val cnt = (b - a + 1).toFloat()
-        val dx = (sx / cnt - px[i]) * k
-        val dy = (sy / cnt - py[i]) * k
-        dx.coerceIn(-limit, limit) to dy.coerceIn(-limit, limit)
-    }
-}
-
-private fun stabilizedFrame(src: Bitmap, shift: Pair<Float, Float>): Bitmap {
-    val w = src.width
-    val h = src.height
-    val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-    val m = Matrix()
-    m.postTranslate(-w / 2f, -h / 2f)
-    m.postScale(STAB_ZOOM, STAB_ZOOM)
-    m.postTranslate(w / 2f + shift.first, h / 2f + shift.second)
-    AndroidCanvas(out).drawBitmap(src, m, Paint(Paint.FILTER_BITMAP_FLAG))
-    return out
-}
+// Live Photo stabilization is implemented in LivePhotoEngine.java.
 
 // ───────────────────────── Blur kedalaman (dipakai Portrait sebagai cadangan) ─────────────────────────
 
@@ -1378,7 +1075,7 @@ private fun LumaCameraApp() {
     val executor = remember { ContextCompat.getMainExecutor(context) }
     val analysisExecutor = remember { java.util.concurrent.Executors.newSingleThreadExecutor() }
     DisposableEffect(Unit) { onDispose { analysisExecutor.shutdown() } }
-    val ring = remember { FrameRing() }
+    val ring = remember { LivePhotoEngine.FrameRing() }
     val prefs = remember { context.getSharedPreferences("luma_settings", 0) }
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -1709,6 +1406,19 @@ private fun LumaCameraApp() {
             active.cameraControl.startFocusAndMetering(action)
             focusLocked = lock
             lastFocusPoint = x to y
+            // Saat flash belakang ON, nyalakan LED sebentar agar subjek terlihat saat AF/AE mengukur.
+            if (facing == CameraSelector.LENS_FACING_BACK &&
+                flashMode == FlashMode.ON && active.cameraInfo.hasFlashUnit() && !busy
+            ) {
+                scope.launch {
+                    try {
+                        active.cameraControl.enableTorch(true)
+                        delay(80)
+                    } finally {
+                        try { active.cameraControl.enableTorch(false) } catch (_: Exception) { }
+                    }
+                }
+            }
             // tampilkan kotak kuning di titik ketukan (animasi diulang tiap ketukan lewat focusKey)
             focusPoint = Offset(x, y)
             focusKey++
@@ -1897,7 +1607,18 @@ private fun LumaCameraApp() {
 
                 torch = false
                 bound.cameraControl.enableTorch(false)
-                exposure = 0
+                // Front selfie sensors often underexpose indoors. Add a modest AE lift
+                // while preserving the camera's automatic exposure/gain decisions.
+                val aeRange = bound.cameraInfo.exposureState.exposureCompensationRange
+                val defaultExposure = if (facing == CameraSelector.LENS_FACING_FRONT) {
+                    minOf(3, aeRange.upper).coerceAtLeast(aeRange.lower)
+                } else {
+                    0.coerceIn(aeRange.lower, aeRange.upper)
+                }
+                exposure = defaultExposure
+                if (defaultExposure != 0) {
+                    bound.cameraControl.setExposureCompensationIndex(defaultExposure)
+                }
                 focusLocked = false
                 focusPoint = null
                 status = ""
@@ -2097,7 +1818,7 @@ private fun LumaCameraApp() {
             LIVE: ${if (liveSupported) "didukung" else "tidak didukung"}
 
             DETEKSI LENSA (alasan ultrawide muncul / tidak)
-        """.trimIndent() + "\n" + lensNote + "\nDAFTAR KAMERA (Camera2)\n" + dumpCameras(context)
+        """.trimIndent() + "\n" + lensNote + "\nDAFTAR KAMERA (Camera2)\n" + Camera2Diagnostics.dumpCameras(context)
     }
 
     fun insertJpeg(bytes: ByteArray): android.net.Uri? {
@@ -2116,29 +1837,55 @@ private fun LumaCameraApp() {
 
     fun finishLivePhoto(jpeg: ByteArray, markNs: Long) {
         scope.launch {
-            val waitMs = (markNs + 1_500_000_000L - System.nanoTime()) / 1_000_000L + 150L
+            // Record the full two-second post-shutter window before encoding.
+            val waitMs = (markNs + 2_000_000_000L - System.nanoTime()) / 1_000_000L + 250L
             if (waitMs > 0) delay(waitMs)
-            val frames = ring.snapshot(markNs - 1_500_000_000L, markNs + 1_500_000_000L)
+            val frames = ring.snapshot(markNs - 2_000_000_000L, markNs + 2_000_000_000L)
+            val liveFilter = filter
+            val liveConfig = activeConfig.validated()
+            var liveFailure = ""
             val bytes = withContext(Dispatchers.Default) {
-                if (frames.size < 8) {
+                if (frames.size < 32) {
+                    liveFailure = "BUFFER FRAME KURANG: ${frames.size}/32"
                     jpeg
                 } else {
+                    val best = LivePhotoEngine.selectBestFrame(frames)
                     val tmp = File(context.cacheDir, "luma_live_${stamp()}.mp4")
-                    // stabilisasi digital: meredam getaran tangan pada klip (gagal → klip tetap dibuat tanpa koreksi)
+                    // Stabilize the complete 4-second clip without changing its timing.
                     val corrections = try {
-                        stabilizationPath(frames, ring.w, ring.h)
+                        LivePhotoEngine.stabilizationPath(frames, ring.width, ring.height)
                     } catch (_: Throwable) {
                         null
                     }
-                    val ok = encodeFramesToMp4(frames, ring.w, ring.h, ring.rotation, tmp, corrections)
-                    if (!ok) {
+                    val ok = LivePhotoEngine.encodeFramesToMp4(
+                        frames, ring.width, ring.height, ring.rotation, tmp, corrections
+                    )
+                    if (!ok || best == null) {
+                        liveFailure = if (!ok) "ENCODER GAGAL: ${LivePhotoEngine.lastError()}" else "FRAME FOTO TERBAIK TIDAK ADA"
                         tmp.delete()
                         jpeg
                     } else {
-                        val mp4 = tmp.readBytes()
-                        tmp.delete()
-                        val before = frames.count { it.tNs < markNs }
-                        buildMotionPhoto(jpeg, mp4, before * 1_000_000L / LIVE_FPS)
+                        val raw = BitmapFactory.decodeByteArray(best.jpeg, 0, best.jpeg.size)
+                        if (raw == null) {
+                            liveFailure = "FRAME FOTO TIDAK BISA DIBACA"
+                            tmp.delete()
+                            jpeg
+                        } else {
+                            val oriented = if (ring.rotation != 0) {
+                                val matrix = Matrix().apply { postRotate(ring.rotation.toFloat()) }
+                                Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+                                    .also { if (it !== raw) raw.recycle() }
+                            } else raw
+                            val looked = renderLook(oriented, lookMatrix(liveFilter, liveConfig))
+                            if (looked !== oriented) oriented.recycle()
+                            val out = ByteArrayOutputStream()
+                            looked.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                            looked.recycle()
+                            val mp4 = tmp.readBytes()
+                            tmp.delete()
+                            val presentationUs = ((best.tNs - frames.first().tNs) / 1_000L).coerceAtLeast(0L)
+                            LivePhotoEngine.buildMotionPhoto(out.toByteArray(), mp4, presentationUs)
+                        }
                     }
                 }
             }
@@ -2150,7 +1897,7 @@ private fun LumaCameraApp() {
             status = when {
                 uri == null -> "PHOTO PROCESS FAILED"
                 bytes.size > jpeg.size -> tr("FOTO LIVE TERSIMPAN", "LIVE PHOTO SAVED")
-                else -> tr("FOTO TERSIMPAN (LIVE GAGAL)", "PHOTO SAVED (LIVE FAILED)")
+                else -> "LIVE PHOTO FAILED — $liveFailure"
             }
         }
     }
@@ -2219,6 +1966,8 @@ private fun LumaCameraApp() {
         }
         if (busy) return
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+        // The Live Photo timeline is anchored to the user's shutter press, not the later callback.
+        val shutterMarkNs = System.nanoTime()
         val shotMode = mode
         // Flash ON = "berkedip": menyala singkat saat shutter ditekan, MATI begitu frame terambil
         // (bukan menunggu file selesai ditulis), baru gambar diproses. Night tidak memakai flash.
@@ -2226,7 +1975,9 @@ private fun LumaCameraApp() {
             fastFlash && shotMode != ShootMode.NIGHT && camera?.cameraInfo?.hasFlashUnit() == true
         val frontFlash = facing == CameraSelector.LENS_FACING_FRONT && flashMode == FlashMode.ON &&
             shotMode != ShootMode.NIGHT
-        val live = livePhotoClip && liveSupported && ring.count() >= 8 && shotMode != ShootMode.NIGHT
+        // Require almost two seconds of pre-roll; otherwise save a normal still instead of a truncated Live Photo.
+        val live = livePhotoClip && liveSupported &&
+            ring.hasPreRoll(shutterMarkNs, 1_900_000_000L) && shotMode != ShootMode.NIGHT
         val frameCount = if (shotMode == ShootMode.NIGHT) 4 else 1
         val nightStrength = activeConfig.validated().nightStrength
 
@@ -2246,16 +1997,31 @@ private fun LumaCameraApp() {
         scope.launch {
             busy = true
             if (backFlash) {
-                camera?.cameraControl?.enableTorch(true)   // nyala cepat agar AE menyesuaikan
-                delay(110)
+                // Preserve the requested pulse pattern, but reduce the final capture pulse.
+                // Camera2 strength control is used when the device advertises it; otherwise
+                // shorten the final full-power pulse as a conservative fallback.
+                val flashCamera = camera
+                val flashInfo = flashCamera?.cameraInfo
+                val reducedTorch = setTorchStrengthPercent(context, flashInfo, 50)
+                flashCamera?.cameraControl?.enableTorch(true)
+                delay(200)
+                flashCamera?.cameraControl?.enableTorch(false)
+                delay(800)
+                flashCamera?.cameraControl?.enableTorch(true)
+                delay(150)
+                flashCamera?.cameraControl?.enableTorch(false)
+                delay(80)
+                flashCamera?.cameraControl?.enableTorch(true)
+                delay(if (reducedTorch) 200 else 90)
             }
             if (frontFlash) {
+                // Give the display time to reach full brightness before starting exposure.
                 screenFlash = true
-                delay(220)
+                delay(350)
             }
-            flashTarget = if (backFlash || frontFlash) .95f else .5f
+            flashTarget = if (frontFlash) .95f else if (backFlash) 0f else .5f
 
-            val markNs = System.nanoTime()
+            val markNs = shutterMarkNs
             val shots = ArrayList<CapturedPhoto>()
             var errorCode = -1
             for (i in 0 until frameCount) {
@@ -2265,8 +2031,13 @@ private fun LumaCameraApp() {
                 val done = CompletableDeferred<CapturedPhoto?>()
                 image.takePicture(executor, object : ImageCapture.OnImageCapturedCallback() {
                     override fun onCaptureSuccess(img: ImageProxy) {
-                        // frame sudah terambil → flash langsung dimatikan
-                        if (backFlash && !torch) camera?.cameraControl?.enableTorch(false)
+                        // Live Photo timing remains anchored to the physical shutter press.
+                        // The image has completed exposure; now safely switch the LED off.
+                        if (backFlash) {
+                            camera?.cameraControl?.enableTorch(false)
+                            // Restore normal torch output after the reduced-power capture.
+                            if (setTorchStrengthPercent(context, camera?.cameraInfo, 100)) Unit
+                        }
                         screenFlash = false
                         val cp = captureOf(img)
                         img.close()
@@ -2274,7 +2045,10 @@ private fun LumaCameraApp() {
                     }
 
                     override fun onError(exception: ImageCaptureException) {
-                        if (backFlash && !torch) camera?.cameraControl?.enableTorch(false)
+                        if (backFlash) {
+                            camera?.cameraControl?.enableTorch(false)
+                            setTorchStrengthPercent(context, camera?.cameraInfo, 100)
+                        }
                         screenFlash = false
                         errorCode = exception.imageCaptureError
                         done.complete(null)
@@ -2582,7 +2356,20 @@ private fun LumaCameraApp() {
                         // Kotak fokus kuning di titik ketukan (hilang sendiri; tetap tampil bila AE/AF dikunci)
                         val fp = focusPoint
                         if (fp != null && !menuOpen) {
-                            FocusSquare(fp, focusKey, focusLocked)
+                            val aeRange = camera?.cameraInfo?.exposureState?.exposureCompensationRange
+                            val exposureLow = aeRange?.lower ?: -4
+                            val exposureHigh = aeRange?.upper ?: 4
+                            FocusSquare(
+                                point = fp,
+                                key = focusKey,
+                                locked = focusLocked,
+                                exposure = exposure,
+                                exposureRange = exposureLow..exposureHigh,
+                                onExposureChange = { value ->
+                                    exposure = value.coerceIn(exposureLow, exposureHigh)
+                                    camera?.cameraControl?.setExposureCompensationIndex(exposure)
+                                }
+                            )
                         }
 
                         // Macro + zoom (tombol zoom mengikuti kemampuan lensa perangkat)
@@ -3341,31 +3128,43 @@ private fun SettingSwitch(
  * `point` dalam piksel pada koordinat area preview.
  */
 @Composable
-private fun FocusSquare(point: Offset, key: Int, locked: Boolean) {
+private fun FocusSquare(
+    point: Offset,
+    key: Int,
+    locked: Boolean,
+    exposure: Int,
+    exposureRange: IntRange,
+    onExposureChange: (Int) -> Unit
+) {
     val scale = remember { Animatable(1.35f) }
-    val alpha = remember { Animatable(1f) }
+    val fadeAnim = remember { Animatable(1f) }
     val lockedNow by rememberUpdatedState(locked)
     val density = LocalDensity.current
     val boxPx = with(density) { 78.dp.toPx() }
 
     LaunchedEffect(key) {
-        alpha.snapTo(1f)
+        fadeAnim.snapTo(1f)
         scale.snapTo(1.35f)
         launch { scale.animateTo(1f, spring(dampingRatio = .55f, stiffness = 380f)) }
         if (!lockedNow) {
             delay(1500)
-            if (!lockedNow) alpha.animateTo(0f, tween(300))
+            if (!lockedNow) fadeAnim.animateTo(0f, tween(300))
         }
     }
 
+    Box(
+        Modifier.offset {
+            IntOffset((point.x - boxPx / 2f).roundToInt(), (point.y - boxPx / 2f).roundToInt())
+        }.width(132.dp).height(112.dp)
+            .graphicsLayer {
+                alpha = fadeAnim.value
+            }
+    ) {
     Canvas(
-        Modifier
-            .offset { IntOffset((point.x - boxPx / 2f).roundToInt(), (point.y - boxPx / 2f).roundToInt()) }
-            .size(78.dp)
+        Modifier.size(78.dp)
             .graphicsLayer {
                 scaleX = scale.value
                 scaleY = scale.value
-                this.alpha = alpha.value
             }
     ) {
         val sw = 1.6.dp.toPx()
@@ -3383,6 +3182,34 @@ private fun FocusSquare(point: Offset, key: Int, locked: Boolean) {
         drawLine(IosYellow, Offset(size.width / 2f, size.height - sw), Offset(size.width / 2f, size.height - sw - tick), sw)
         drawLine(IosYellow, Offset(sw, size.height / 2f), Offset(sw + tick, size.height / 2f), sw)
         drawLine(IosYellow, Offset(size.width - sw, size.height / 2f), Offset(size.width - sw - tick, size.height / 2f), sw)
+    }
+    // Penggeser exposure vertikal di sisi kanan kotak fokus, seperti kontrol kamera iPhone.
+    if (exposureRange.first < exposureRange.last) {
+        Column(
+            Modifier.align(Alignment.CenterEnd).width(48.dp).height(108.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                if (exposure > 0) "+$exposure" else "$exposure",
+                color = IosYellow,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Slider(
+                value = exposure.toFloat().coerceIn(
+                    exposureRange.first.toFloat(), exposureRange.last.toFloat()
+                ),
+                onValueChange = { onExposureChange(it.roundToInt()) },
+                valueRange = exposureRange.first.toFloat()..exposureRange.last.toFloat(),
+                steps = (exposureRange.last - exposureRange.first - 1).coerceAtLeast(0),
+                modifier = Modifier.width(92.dp).height(28.dp).graphicsLayer {
+                    rotationZ = 270f
+                }
+            )
+            Text("EV", color = Color.White.copy(.75f), fontSize = 9.sp)
+        }
+    }
     }
 }
 
