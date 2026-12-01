@@ -514,32 +514,53 @@ private fun dumpCameras(context: Context): String {
     val sb = StringBuilder()
     try {
         val mgr = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
-        for (id in mgr.cameraIdList) {
+        val ids = mgr.cameraIdList
+        sb.appendLine("DUMB ID RAW · Camera2 IDs: ${ids.size}")
+        sb.appendLine("Daftar ID: ${ids.joinToString(",").ifEmpty { "-" }}")
+        for (id in ids) {
             val ch = mgr.getCameraCharacteristics(id)
             val face = when (ch.get(CameraCharacteristics.LENS_FACING)) {
                 CameraCharacteristics.LENS_FACING_BACK -> "BACK"
                 CameraCharacteristics.LENS_FACING_FRONT -> "FRONT"
-                else -> "EXT"
+                else -> "EXTERNAL/UNKNOWN"
+            }
+            val level = when (ch.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)) {
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LEGACY -> "LEGACY"
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_LIMITED -> "LIMITED"
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_FULL -> "FULL"
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_3 -> "LEVEL_3"
+                CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL_EXTERNAL -> "EXTERNAL"
+                else -> "UNKNOWN"
             }
             val zr = if (Build.VERSION.SDK_INT >= 30) ch.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE) else null
             val phys = if (Build.VERSION.SDK_INT >= 28) ch.physicalCameraIds.toList() else emptyList()
-            val eq = eqFocal(ch)?.let { String.format(Locale.US, "%.0fmm", it) } ?: "?"
-            sb.appendLine(
-                "id $id · $face · $eq · zoom ${zr?.lower ?: "-"}–${zr?.upper ?: "-"} · " +
-                    "fisik ${if (phys.isEmpty()) "-" else phys.joinToString(",")}"
-            )
+            val caps = ch.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: intArrayOf()
+            val logical = Build.VERSION.SDK_INT >= 28 &&
+                caps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_LOGICAL_MULTI_CAMERA)
+            val focal = ch.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                ?.joinToString("/") { String.format(Locale.US, "%.2f", it) } ?: "-"
+            val sensor = ch.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+            val pixels = ch.get(CameraCharacteristics.SENSOR_INFO_PIXEL_ARRAY_SIZE)
+            val minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+            val eq = eqFocal(ch)?.let { String.format(Locale.US, "%.1fmm", it) } ?: "?"
+            sb.appendLine("ID=$id · $face · $level · eq=$eq · focal=$focal")
+            sb.appendLine("  logicalMultiCamera=$logical · zoom=${zr?.lower ?: "-"}–${zr?.upper ?: "-"}")
+            sb.appendLine("  sensor=${sensor?.width ?: "-"}x${sensor?.height ?: "-"}mm · pixels=${pixels?.width ?: "-"}x${pixels?.height ?: "-"} · minFocus=$minFocus")
+            sb.appendLine("  physicalCameraIds=${if (phys.isEmpty()) "[]" else phys.joinToString(prefix = "[", postfix = "]")}")
             for (p in phys) {
                 try {
                     val pc = mgr.getCameraCharacteristics(p)
-                    val peq = eqFocal(pc)?.let { String.format(Locale.US, "%.0fmm", it) } ?: "?"
-                    sb.appendLine("   ↳ $p: $peq · ${String.format(Locale.US, "%.0f", megapixels(pc))}MP")
-                } catch (_: Exception) {
-                    sb.appendLine("   ↳ $p: tidak bisa dibaca aplikasi")
+                    val peq = eqFocal(pc)?.let { String.format(Locale.US, "%.1fmm", it) } ?: "?"
+                    val pf = pc.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)
+                        ?.joinToString("/") { String.format(Locale.US, "%.2f", it) } ?: "-"
+                    sb.appendLine("    PHYSICAL ID=$p · eq=$peq · focal=$pf · ${String.format(Locale.US, "%.1f", megapixels(pc))}MP")
+                } catch (e: Exception) {
+                    sb.appendLine("    PHYSICAL ID=$p · unreadable=${e.javaClass.simpleName}")
                 }
             }
         }
     } catch (e: Exception) {
-        sb.appendLine("gagal membaca kamera: ${e.javaClass.simpleName}")
+        sb.appendLine("DUMB ID gagal: ${e.javaClass.simpleName}: ${e.message}")
     }
     return sb.toString()
 }
