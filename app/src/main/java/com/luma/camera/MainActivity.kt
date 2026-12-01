@@ -94,9 +94,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Locale
@@ -165,7 +167,26 @@ private fun Modifier.bounceClick(enabled: Boolean = true, onClick: () -> Unit): 
 // ───────────────────────── Model ─────────────────────────
 
 private enum class ShootMode(val title: String) {
-    CINEMATIC("CINEMATIC"), VIDEO("VIDEO"), PHOTO("PHOTO")
+    CINEMATIC("CINEMATIC"), VIDEO("VIDEO"), PHOTO("PHOTO"),
+    PORTRAIT("PORTRAIT"), NIGHT("NIGHT"), HD("HD"), MACRO("MACRO")
+}
+
+private fun filterMatrix(
+    saturation: Float = 1f, contrast: Float = 1f, brightness: Float = 0f,
+    red: Float = 1f, green: Float = 1f, blue: Float = 1f
+): FloatArray {
+    val offset = 128f * (1f - contrast) + brightness
+    return floatArrayOf(
+        contrast * red, 0f, 0f, 0f, offset,
+        0f, contrast * green, 0f, 0f, offset,
+        0f, 0f, contrast * blue, 0f, offset,
+        0f, 0f, 0f, 1f, 0f
+    ).let { values ->
+        val matrix = ColorMatrix()
+        matrix.setSaturation(saturation)
+        matrix.postConcat(ColorMatrix(values))
+        matrix.array
+    }
 }
 
 private enum class FlashMode(val label: String) {
@@ -173,21 +194,16 @@ private enum class FlashMode(val label: String) {
 }
 
 private enum class PhotoFilter(val title: String, val matrix: FloatArray) {
-    ORIGINAL("Original", floatArrayOf(
-        1f,0f,0f,0f,0f, 0f,1f,0f,0f,0f, 0f,0f,1f,0f,0f, 0f,0f,0f,1f,0f
-    )),
-    VIVID("Vivid", floatArrayOf(
-        1.18f,0f,0f,0f,0f, 0f,1.18f,0f,0f,0f, 0f,0f,1.18f,0f,0f, 0f,0f,0f,1f,0f
-    )),
-    WARM("Warm", floatArrayOf(
-        1.12f,0f,0f,0f,8f, 0f,1.02f,0f,0f,2f, 0f,0f,0.88f,0f,-5f, 0f,0f,0f,1f,0f
-    )),
-    COOL("Cool", floatArrayOf(
-        .9f,0f,0f,0f,-3f, 0f,1.02f,0f,0f,0f, 0f,0f,1.15f,0f,8f, 0f,0f,0f,1f,0f
-    )),
-    MONO("Mono", floatArrayOf(
-        .30f,.59f,.11f,0f,0f, .30f,.59f,.11f,0f,0f, .30f,.59f,.11f,0f,0f, 0f,0f,0f,1f,0f
-    ))
+    ORIGINAL("Original", filterMatrix()),
+    VIVID("Vivid", filterMatrix(1.35f, 1.06f)),
+    VIVID_WARM("Vivid Warm", filterMatrix(1.3f, 1.05f, red = 1.06f, blue = .93f)),
+    VIVID_COOL("Vivid Cool", filterMatrix(1.3f, 1.05f, red = .94f, blue = 1.07f)),
+    DRAMATIC("Dramatic", filterMatrix(.85f, 1.3f, -6f)),
+    DRAMATIC_WARM("Dramatic Warm", filterMatrix(.85f, 1.3f, -6f, 1.06f, 1f, .93f)),
+    DRAMATIC_COOL("Dramatic Cool", filterMatrix(.85f, 1.3f, -6f, .94f, 1f, 1.07f)),
+    MONO("Mono", filterMatrix(0f)),
+    SILVERTONE("Silvertone", filterMatrix(0f, 1.12f, 8f)),
+    NOIR("Noir", filterMatrix(0f, 1.5f, -14f))
 }
 
 /** Satu lensa fisik belakang. factor = zoom relatif terhadap kamera utama (1x). */
@@ -650,56 +666,68 @@ private fun LumaCameraApp() {
     }
 
     fun saveFilteredPhoto(temp: File) {
-        try {
-            val source = BitmapFactory.decodeFile(temp.absolutePath) ?: error("Cannot decode photo")
-            val outputBitmap = Bitmap.createBitmap(source.width, source.height, Bitmap.Config.ARGB_8888)
-            val canvas = AndroidCanvas(outputBitmap)
-            val config = activeConfig.validated()
-
-            val combinedMatrix = ColorMatrix(filter.matrix).apply {
-                postConcat(ColorMatrix().apply { setSaturation(config.saturation) })
-                val c = config.contrast
-                val offset = 128f * (1f - c)
-                postConcat(
-                    ColorMatrix(
-                        floatArrayOf(
-                            c, 0f, 0f, 0f, offset + config.temperature * .12f,
-                            0f, c, 0f, 0f, offset + config.tint * .04f,
-                            0f, 0f, c, 0f, offset - config.temperature * .12f,
-                            0f, 0f, 0f, 1f, 0f
-                        )
+        val selectedFilter = filter
+        val selectedMode = mode
+        val config = activeConfig.validated()
+        status = tr("MEMPROSES FOTO…", "PROCESSING PHOTO…")
+        scope.launch {
+            val bitmap = withContext(Dispatchers.Default) {
+                runCatching {
+                    LumaPhotoProcessor.process(
+                        temp.readBytes(),
+                        selectedFilter.matrix,
+                        config.saturation,
+                        config.contrast,
+                        config.temperature,
+                        config.tint,
+                        portrait = selectedMode == ShootMode.PORTRAIT || selectedMode == ShootMode.CINEMATIC
                     )
+                }.getOrNull()
+            }
+            temp.delete()
+            if (bitmap == null) {
+                status = "PHOTO PROCESS FAILED"
+                return@launch
+            }
+            val uri = runCatching {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, "LUMA_${stamp()}.jpg")
+                    put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/LumaCamera")
+                    if (Build.VERSION.SDK_INT >= 29) put(MediaStore.MediaColumns.IS_PENDING, 1)
+                }
+                val inserted = context.contentResolver.insert(
+                    MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
+                ) ?: error("MediaStore insert failed")
+                try {
+                    context.contentResolver.openOutputStream(inserted)?.use { output ->
+                        bitmap.compress(Bitmap.CompressFormat.JPEG, if (selectedMode == ShootMode.HD) 100 else 95, output)
+                    } ?: error("Output stream unavailable")
+                    if (Build.VERSION.SDK_INT >= 29) context.contentResolver.update(
+                        inserted, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null
+                    )
+                    inserted
+                } catch (t: Throwable) {
+                    context.contentResolver.delete(inserted, null, null)
+                    throw t
+                }
+            }.getOrNull()
+            if (uri == null) {
+                bitmap.recycle()
+                status = "PHOTO SAVE FAILED"
+                return@launch
+            }
+            lastPhoto = withContext(Dispatchers.Default) {
+                val scale = minOf(1f, 320f / max(bitmap.width, bitmap.height))
+                Bitmap.createScaledBitmap(
+                    bitmap, max(1, (bitmap.width * scale).toInt()),
+                    max(1, (bitmap.height * scale).toInt()), true
                 )
             }
-
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                colorFilter = ColorMatrixColorFilter(combinedMatrix)
-            }
-            canvas.drawBitmap(source, 0f, 0f, paint)
-
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, "LUMA_${stamp()}.jpg")
-                put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg")
-                put(MediaStore.Images.Media.RELATIVE_PATH, "DCIM/LumaCamera")
-            }
-            val uri = context.contentResolver.insert(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values
-            ) ?: error("MediaStore insert failed")
-
-            context.contentResolver.openOutputStream(uri)?.use {
-                outputBitmap.compress(Bitmap.CompressFormat.JPEG, 95, it)
-            }
-
-            lastPhoto = outputBitmap.copy(Bitmap.Config.ARGB_8888, false)
             lastMediaUri = uri
             lastMediaIsVideo = false
-            source.recycle()
-            outputBitmap.recycle()
-            temp.delete()
-            status = "${tr("FOTO TERSIMPAN", "PHOTO SAVED")} · ${filter.title.uppercase(Locale.US)}"
-        } catch (_: Exception) {
-            status = "PHOTO PROCESS FAILED"
-            temp.delete()
+            bitmap.recycle()
+            status = "${tr("FOTO TERSIMPAN", "PHOTO SAVED")} · ${selectedFilter.title.uppercase(Locale.US)}"
         }
     }
 
