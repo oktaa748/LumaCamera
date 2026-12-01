@@ -638,6 +638,26 @@ private fun LumaCameraApp() {
     LaunchedEffect(videoStabilization, camera2Engine, camera2Ready) {
         if (camera2Ready) camera2Engine?.setVideoStabilization(videoStabilization)
     }
+
+    LaunchedEffect(mode, camera2Engine, camera2Ready) {
+        val engine = camera2Engine ?: return@LaunchedEffect
+        if (!camera2Ready) return@LaunchedEffect
+        if (mode == ShootMode.MACRO) {
+            if (!engine.setMacroFocus(true)) {
+                status = tr("AF MAKRO TIDAK DIDUKUNG SENSOR", "MACRO AF NOT SUPPORTED BY SENSOR")
+            } else {
+                status = tr("FOKUS MAKRO AKTIF", "MACRO FOCUS ACTIVE")
+            }
+        } else {
+            engine.setMacroFocus(false)
+        }
+        if (mode == ShootMode.NIGHT) {
+            val range = camera2Characteristics?.get(CameraCharacteristics.CONTROL_AE_COMPENSATION_RANGE)
+            engine.setExposureCompensation(range?.upper?.coerceAtMost(2) ?: 0)
+        } else {
+            engine.setExposureCompensation(0)
+        }
+    }
     LaunchedEffect(granted) { if (granted) refreshLatestMedia() }
 
     fun scanDiagnostics(): String {
@@ -1104,6 +1124,19 @@ private fun LumaCameraApp() {
                                     }) {
                                         Text("$quality · 30", color = IosYellow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                                     }
+                                    mode == ShootMode.CINEMATIC || mode == ShootMode.PORTRAIT -> GlassPill(Modifier, {}) {
+                                        Text(if (mode == ShootMode.PORTRAIT) "PORTRAIT · AI" else "CINEMATIC · AI",
+                                            color = IosYellow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    mode == ShootMode.NIGHT -> GlassPill(Modifier, {}) {
+                                        Text("NIGHT · EXP", color = IosYellow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    mode == ShootMode.HD -> GlassPill(Modifier, {}) {
+                                        Text("HD · JPEG 100", color = IosYellow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                    mode == ShootMode.MACRO -> GlassPill(Modifier, {}) {
+                                        Text("MACRO · AF", color = IosYellow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                    }
                                 }
                             }
 
@@ -1147,12 +1180,16 @@ private fun LumaCameraApp() {
                                     Modifier.align(Alignment.CenterStart)
                                         .size(32.dp)
                                         .bounceClick {
-                                            status = tr("MACRO TIDAK DIDUKUNG", "MACRO NOT SUPPORTED")
+                                            if (!isRecording) {
+                                                zoomByTap = false
+                                                zoom = 1f
+                                                mode = if (mode == ShootMode.MACRO) ShootMode.PHOTO else ShootMode.MACRO
+                                            }
                                         }
                                         .liquidGlass(CircleShape),
                                     contentAlignment = Alignment.Center
                                 ) {
-                                    Icon(Icons.Default.FilterVintage, null, tint = IosYellow, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Default.FilterVintage, null, tint = if (mode == ShootMode.MACRO) IosYellow else Color.White, modifier = Modifier.size(16.dp))
                                 }
                             }
 
