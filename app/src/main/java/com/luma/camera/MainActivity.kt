@@ -1568,7 +1568,18 @@ private fun LumaCameraApp() {
 
                 torch = false
                 bound.cameraControl.enableTorch(false)
-                exposure = 0
+                // Front selfie sensors often underexpose indoors. Add a modest AE lift
+                // while preserving the camera's automatic exposure/gain decisions.
+                val aeRange = bound.cameraInfo.exposureState.exposureCompensationRange
+                val defaultExposure = if (facing == CameraSelector.LENS_FACING_FRONT) {
+                    minOf(3, aeRange.upper).coerceAtLeast(aeRange.lower)
+                } else {
+                    0.coerceIn(aeRange.lower, aeRange.upper)
+                }
+                exposure = defaultExposure
+                if (defaultExposure != 0) {
+                    bound.cameraControl.setExposureCompensationIndex(defaultExposure)
+                }
                 focusLocked = false
                 focusPoint = null
                 status = ""
@@ -1957,8 +1968,9 @@ private fun LumaCameraApp() {
                 delay(90)
             }
             if (frontFlash) {
+                // Give the display time to reach full brightness before starting exposure.
                 screenFlash = true
-                delay(220)
+                delay(350)
             }
             flashTarget = if (backFlash || frontFlash) .95f else .5f
 
