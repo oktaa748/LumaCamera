@@ -340,6 +340,32 @@ private fun camId(info: CameraInfo): String? = try {
     null
 }
 
+/**
+ * Set the rear LED torch strength when the device exposes Camera2 strength control.
+ * Returns false on unsupported devices so callers can use a conservative fallback.
+ */
+@OptIn(ExperimentalCamera2Interop::class)
+private fun setTorchStrengthPercent(context: Context, info: CameraInfo?, percent: Int): Boolean {
+    if (Build.VERSION.SDK_INT < 33 || info == null) return false
+    return try {
+        val id = Camera2CameraInfo.from(info).cameraId
+        val manager = context.getSystemService(Context.CAMERA_SERVICE) as android.hardware.camera2.CameraManager
+        val characteristics = manager.getCameraCharacteristics(id)
+        val keyField = CameraCharacteristics::class.java
+            .getField("FLASH_INFO_STRENGTH_MAXIMUM_LEVEL")
+        @Suppress("UNCHECKED_CAST")
+        val key = keyField.get(null) as CameraCharacteristics.Key<Int>
+        val maximum = characteristics.get(key) ?: return false
+        if (maximum <= 1) return false
+        val level = (1f + (maximum - 1) * (percent.coerceIn(1, 100) / 100f))
+            .roundToInt().coerceIn(1, maximum)
+        manager.setTorchStrengthLevel(id, level)
+        true
+    } catch (_: Throwable) {
+        false
+    }
+}
+
 
 private fun setBoolSafe(target: Any, method: String, value: Boolean): Boolean = try {
     target.javaClass.getMethod(method, java.lang.Boolean.TYPE).invoke(target, value)
@@ -1967,18 +1993,22 @@ private fun LumaCameraApp() {
         scope.launch {
             busy = true
             if (backFlash) {
-                // Softer three-stage sequence: initial 200ms pulse, long 800ms pause,
-                // a brief 150ms metering pulse, then final 200ms illumination during exposure.
-                camera?.cameraControl?.enableTorch(true)
+                // Preserve the requested pulse pattern, but reduce the final capture pulse.
+                // Camera2 strength control is used when the device advertises it; otherwise
+                // shorten the final full-power pulse as a conservative fallback.
+                val flashCamera = camera
+                val flashInfo = flashCamera?.cameraInfo
+                val reducedTorch = setTorchStrengthPercent(context, flashInfo, 50)
+                flashCamera?.cameraControl?.enableTorch(true)
                 delay(200)
-                camera?.cameraControl?.enableTorch(false)
+                flashCamera?.cameraControl?.enableTorch(false)
                 delay(800)
-                camera?.cameraControl?.enableTorch(true)
+                flashCamera?.cameraControl?.enableTorch(true)
                 delay(150)
-                camera?.cameraControl?.enableTorch(false)
+                flashCamera?.cameraControl?.enableTorch(false)
                 delay(80)
-                camera?.cameraControl?.enableTorch(true)
-                delay(200)
+                flashCamera?.cameraControl?.enableTorch(true)
+                delay(if (reducedTorch) 200 else 90)
             }
             if (frontFlash) {
                 // Give the display time to reach full brightness before starting exposure.
@@ -1999,7 +2029,11 @@ private fun LumaCameraApp() {
                     override fun onCaptureSuccess(img: ImageProxy) {
                         // Live Photo timing remains anchored to the physical shutter press.
                         // The image has completed exposure; now safely switch the LED off.
-                        if (backFlash) camera?.cameraControl?.enableTorch(false)
+                        if (backFlash) {
+                            camera?.cameraControl?.enableTorch(false)
+                            // Restore normal torch output after the reduced-power capture.
+                            if (setTorchStrengthPercent(context, camera?.cameraInfo, 100)) Unit
+                        }
                         screenFlash = false
                         val cp = captureOf(img)
                         img.close()
@@ -2007,7 +2041,10 @@ private fun LumaCameraApp() {
                     }
 
                     override fun onError(exception: ImageCaptureException) {
-                        if (backFlash) camera?.cameraControl?.enableTorch(false)
+                        if (backFlash) {
+                            camera?.cameraControl?.enableTorch(false)
+                            setTorchStrengthPercent(context, camera?.cameraInfo, 100)
+                        }
                         screenFlash = false
                         errorCode = exception.imageCaptureError
                         done.complete(null)
