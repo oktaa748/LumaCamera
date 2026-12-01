@@ -31,7 +31,7 @@ import kotlin.Pair;
  */
 public final class LivePhotoEngine {
     public static final int FPS = 24;
-    private static final long BUFFER_NS = 3_600_000_000L;
+    private static final long BUFFER_NS = 4_600_000_000L;
     private static final long FRAME_INTERVAL_NS = 1_000_000_000L / FPS;
 
     private LivePhotoEngine() {}
@@ -79,6 +79,13 @@ public final class LivePhotoEngine {
             synchronized (frames) { return frames.size(); }
         }
 
+        /** True only when the rolling buffer already contains the requested pre-shutter interval. */
+        public boolean hasPreRoll(long markNs, long requiredNs) {
+            synchronized (frames) {
+                return !frames.isEmpty() && frames.peekFirst().tNs <= markNs - requiredNs;
+            }
+        }
+
         public List<Frame> snapshot(long fromNs, long toNs) {
             synchronized (frames) {
                 List<Frame> result = new ArrayList<>();
@@ -92,6 +99,68 @@ public final class LivePhotoEngine {
         public int getWidth() { return width; }
         public int getHeight() { return height; }
         public int getRotation() { return rotation; }
+    }
+
+    /**
+     * Selects the cleanest still-like frame from the complete Live Photo window.
+     * Sharpness is estimated with sampled Laplacian variance; exposure and clipped
+     * highlights/shadows temper the score so noisy or badly exposed frames do not win.
+     */
+    public static Frame selectBestFrame(List<Frame> frames) {
+        if (frames == null || frames.isEmpty()) return null;
+        Frame best = null;
+        double bestScore = -1.0;
+        for (Frame frame : frames) {
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inSampleSize = 4;
+            Bitmap bitmap = BitmapFactory.decodeByteArray(frame.jpeg, 0, frame.jpeg.length, options);
+            if (bitmap == null) continue;
+            try {
+                int w = bitmap.getWidth(), h = bitmap.getHeight();
+                if (w < 8 || h < 8) continue;
+                int[] px = new int[w * h];
+                bitmap.getPixels(px, 0, w, 0, 0, w, h);
+                long sum = 0L;
+                int clipped = 0, total = 0;
+                int[] gray = new int[px.length];
+                for (int i = 0; i < px.length; i++) {
+                    int c = px[i];
+                    int y = ((((c >> 16) & 255) * 77) + (((c >> 8) & 255) * 150)
+                            + ((c & 255) * 29)) >> 8;
+                    gray[i] = y;
+                    sum += y;
+                    if (y < 8 || y > 247) clipped++;
+                    total++;
+                }
+                double mean = (double) sum / Math.max(1, total);
+                double lapSum = 0.0, lapSq = 0.0;
+                int samples = 0;
+                for (int y = 2; y < h - 2; y += 2) {
+                    int row = y * w;
+                    for (int x = 2; x < w - 2; x += 2) {
+                        int i = row + x;
+                        int lap = (4 * gray[i]) - gray[i - 1] - gray[i + 1]
+                                - gray[i - w] - gray[i + w];
+                        lapSum += lap;
+                        lapSq += (double) lap * lap;
+                        samples++;
+                    }
+                }
+                if (samples == 0) continue;
+                double variance = Math.max(0.0, lapSq / samples
+                        - (lapSum / samples) * (lapSum / samples));
+                double exposure = Math.max(0.18, 1.0 - Math.abs(mean - 124.0) / 170.0);
+                double clipping = (double) clipped / Math.max(1, total);
+                double score = Math.log1p(variance) * exposure * Math.max(0.15, 1.0 - clipping * 2.5);
+                if (score > bestScore) {
+                    bestScore = score;
+                    best = frame;
+                }
+            } finally {
+                bitmap.recycle();
+            }
+        }
+        return best != null ? best : frames.get(frames.size() / 2);
     }
 
     private static byte[] yuvToNv21(ImageProxy image) {
