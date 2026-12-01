@@ -1,6 +1,9 @@
 name: Build Luma Camera APK (manual fallback)
 
 on:
+  push:
+    branches:
+      - luma-v2.4-claude-integration
   workflow_dispatch:
 
 jobs:
