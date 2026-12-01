@@ -318,7 +318,7 @@ class Camera2Engine(
                     setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
                     setOutputFile(output.absolutePath)
                     setVideoEncoder(MediaRecorder.VideoEncoder.H264)
-                    setVideoEncodingBitRate(if (targetHeight <= 720) 6500000 else 12000000)
+                    setVideoEncodingBitRate(if (targetHeight <= 720) 9000000 else 18000000)
                     setVideoFrameRate(30)
                     setVideoSize(size.width, size.height)
                     if (withAudio) {
