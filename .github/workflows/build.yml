@@ -4,6 +4,9 @@ on:
   push:
     branches:
       - luma-v2.4-claude-integration
+  pull_request:
+    branches:
+      - camera2-native-migration
   workflow_dispatch:
 
 jobs:
