@@ -1854,7 +1854,7 @@ private fun LumaCameraApp() {
                     val tmp = File(context.cacheDir, "luma_live_${stamp()}.mp4")
                     // stabilisasi digital: meredam getaran tangan pada klip (gagal → klip tetap dibuat tanpa koreksi)
                     val corrections = try {
-                        stabilizationPath(frames, ring.w, ring.h)
+                        stabilizationPath(frames, ring.width, ring.height)
                     } catch (_: Throwable) {
                         null
                     }
