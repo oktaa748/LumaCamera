@@ -1914,9 +1914,13 @@ private fun LumaCameraApp() {
         scope.launch {
             busy = true
             if (backFlash) {
-                // Flash pulse requested: LED ON 200 ms, OFF 100 ms, then expose.
+                // Two-stage flash pulse: ON 200 ms → OFF 100 ms → ON 100 ms → OFF 100 ms → expose.
                 camera?.cameraControl?.enableTorch(true)
                 delay(200)
+                camera?.cameraControl?.enableTorch(false)
+                delay(100)
+                camera?.cameraControl?.enableTorch(true)
+                delay(100)
                 camera?.cameraControl?.enableTorch(false)
                 delay(100)
             }
