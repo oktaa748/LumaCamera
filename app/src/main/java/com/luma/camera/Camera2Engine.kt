@@ -73,6 +73,7 @@ class Camera2Engine(
     @Volatile private var photoFlashMode = 0 // 0=off, 1=auto, 2=always
     @Volatile private var exposureCompensation = 0
     @Volatile private var stabilizationEnabled = false
+    @Volatile private var macroFocusEnabled = false
     @Volatile private var mediaRecorder: MediaRecorder? = null
     @Volatile private var recordingFile: File? = null
     @Volatile private var recording = false
@@ -272,7 +273,8 @@ class Camera2Engine(
                     addTarget(reader.surface)
                     set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                     set(CaptureRequest.CONTROL_AF_MODE,
-                        CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+                        if (macroFocusEnabled && supportsMacroAf()) CaptureRequest.CONTROL_AF_MODE_MACRO
+                        else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                     set(CaptureRequest.CONTROL_AE_MODE, when (photoFlashMode) {
                         1 -> CaptureRequest.CONTROL_AE_MODE_ON_AUTO_FLASH
                         2 -> CaptureRequest.CONTROL_AE_MODE_ON_ALWAYS_FLASH
@@ -458,6 +460,27 @@ class Camera2Engine(
         stabilizationEnabled = enabled
         handler.post { applyRepeatingRequest() }
     }
+
+    /** Uses the camera's macro AF mode only when the active sensor advertises it. */
+    fun setMacroFocus(enabled: Boolean): Boolean {
+        val supported = supportsMacroAf()
+        macroFocusEnabled = enabled && supported
+        handler.post {
+            val builder = repeatingBuilder ?: return@post
+            builder.set(
+                CaptureRequest.CONTROL_AF_MODE,
+                if (macroFocusEnabled) CaptureRequest.CONTROL_AF_MODE_MACRO
+                else CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE
+            )
+            applyRepeatingRequest()
+        }
+        return supported
+    }
+
+    private fun supportsMacroAf(): Boolean =
+        characteristics?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+            ?.contains(CaptureRequest.CONTROL_AF_MODE_MACRO) == true
+
 
     fun focusAt(normalizedX: Float, normalizedY: Float) {
         handler.post {
