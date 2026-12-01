@@ -158,7 +158,6 @@ private val LumaGold = Color(0xFFD9B64D)
 private val LumaDarkText = Color(0xFF20232A)
 private val IosYellow = Color(0xFFFFD60A)
 
-private const val LIVE_FPS = LivePhotoEngine.FPS
 
 private fun stamp(): String =
     SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
@@ -1866,7 +1865,7 @@ private fun LumaCameraApp() {
                         val mp4 = tmp.readBytes()
                         tmp.delete()
                         val before = frames.count { it.tNs < markNs }
-                        LivePhotoEngine.buildMotionPhoto(jpeg, mp4, before * 1_000_000L / LIVE_FPS)
+                        LivePhotoEngine.buildMotionPhoto(jpeg, mp4, before * 1_000_000L / LivePhotoEngine.FPS)
                     }
                 }
             }
