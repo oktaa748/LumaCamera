@@ -1384,6 +1384,10 @@ private fun LumaCameraApp() {
 
     var welcomeDone by remember { mutableStateOf(prefs.getBoolean("welcome_done", false)) }
 
+    // LUMA Device Check: tampil sekali setelah welcome (flag di LumaPrefs), dan bisa diulang dari Settings
+    var deviceChecked by remember { mutableStateOf(LumaPrefs.isCheckDone(context)) }
+    var rescanOpen by remember { mutableStateOf(false) }
+
     var granted by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
@@ -2405,6 +2409,14 @@ private fun LumaCameraApp() {
                 }
             }
 
+            // Verifikasi perangkat saat pertama kali install (scan tidak butuh izin kamera)
+            !deviceChecked -> {
+                LumaDeviceCheckScreen(onContinue = {
+                    LumaPrefs.setCheckDone(context)
+                    deviceChecked = true
+                })
+            }
+
             !granted -> {
                 Box(
                     Modifier.fillMaxSize().background(LumaBlack),
@@ -2482,16 +2494,28 @@ private fun LumaCameraApp() {
                                         }
                                     }
                                     .pointerInput(camera, mode) {
-                                        detectTapGestures { point ->
-                                            if (menuOpen) {
-                                                menuOpen = false
-                                            } else {
-                                                if (mode == ShootMode.CINEMATIC || mode == ShootMode.PORTRAIT) {
-                                                    focusFrac = (point.x / size.width) to (point.y / size.height)
+                                        detectTapGestures(
+                                            // tahan lama = kunci AE/AF (chip "AE/AF LOCK"); ketuk sekali = lepas kunci
+                                            onLongPress = { point ->
+                                                if (!menuOpen) {
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    if (mode == ShootMode.CINEMATIC || mode == ShootMode.PORTRAIT) {
+                                                        focusFrac = (point.x / size.width) to (point.y / size.height)
+                                                    }
+                                                    focusAt(point.x, point.y, true)
                                                 }
-                                                if (!focusLocked) focusAt(point.x, point.y, false)
+                                            },
+                                            onTap = { point ->
+                                                if (menuOpen) {
+                                                    menuOpen = false
+                                                } else {
+                                                    if (mode == ShootMode.CINEMATIC || mode == ShootMode.PORTRAIT) {
+                                                        focusFrac = (point.x / size.width) to (point.y / size.height)
+                                                    }
+                                                    focusAt(point.x, point.y, false)
+                                                }
                                             }
-                                        }
+                                        )
                                     }
                             )
 
@@ -2636,6 +2660,13 @@ private fun LumaCameraApp() {
                                 fontSize = 96.sp,
                                 fontWeight = FontWeight.Light,
                                 modifier = Modifier.align(Alignment.Center)
+                            )
+                        }
+
+                        // Chip AE/AF LOCK (muncul setelah tahan lama di preview)
+                        if (focusLocked && !menuOpen) {
+                            LumaAeAfLockChip(
+                                Modifier.align(Alignment.TopCenter).padding(top = 14.dp)
                             )
                         }
                     }
@@ -3150,11 +3181,16 @@ private fun LumaCameraApp() {
                                     }) { Text("LUMA Config Manager · ${activeConfig.name}") }
 
                                     OutlinedButton(onClick = {
+                                        settingsOpen = false
+                                        rescanOpen = true
+                                    }) { Text(tr("SCAN ULANG PERANGKAT", "RESCAN DEVICE")) }
+
+                                    OutlinedButton(onClick = {
                                         diagnosticText = scanDiagnostics()
                                         diagnosticsOpen = true
                                     }) { Text(tr("SCAN KOMPATIBILITAS PERANGKAT", "SCAN DEVICE COMPATIBILITY")) }
 
-                                    Text("Luma Camera v1.6", fontWeight = FontWeight.Bold)
+                                    Text("Luma Camera v1.7", fontWeight = FontWeight.Bold)
                                     Text("Developer: Oktaa", fontSize = 12.sp)
                                 }
                             },
@@ -3263,6 +3299,13 @@ private fun LumaCameraApp() {
                                 }
                             }
                         )
+                    }
+
+                    // Scan ulang perangkat: overlay di atas kamera (kamera tidak di-unbind)
+                    if (rescanOpen) {
+                        Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { } }) {
+                            LumaDeviceCheckScreen(onContinue = { rescanOpen = false })
+                        }
                     }
                 }
             }
