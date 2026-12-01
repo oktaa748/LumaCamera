@@ -30,9 +30,9 @@ import kotlin.Pair;
  * and packages the MP4 as a Google Motion Photo JPEG.
  */
 public final class LivePhotoEngine {
-    public static final int FPS = 15;
+    public static final int FPS = 24;
     private static final long BUFFER_NS = 5_000_000_000L;
-    private static final long FRAME_INTERVAL_NS = 1_000_000_000L / FPS - 4_000_000L;
+    private static final long FRAME_INTERVAL_NS = 1_000_000_000L / FPS - 2_000_000L;
 
     private LivePhotoEngine() {}
 
@@ -60,7 +60,7 @@ public final class LivePhotoEngine {
                 byte[] nv21 = yuvToNv21(image);
                 ByteArrayOutputStream out = new ByteArrayOutputStream(90_000);
                 new YuvImage(nv21, ImageFormat.NV21, image.getWidth(), image.getHeight(), null)
-                        .compressToJpeg(new Rect(0, 0, image.getWidth(), image.getHeight()), 70, out);
+                        .compressToJpeg(new Rect(0, 0, image.getWidth(), image.getHeight()), 85, out);
                 width = image.getWidth();
                 height = image.getHeight();
                 rotation = image.getImageInfo().getRotationDegrees();
@@ -154,7 +154,7 @@ public final class LivePhotoEngine {
                     MediaFormat.MIMETYPE_VIDEO_AVC, width, height);
             format.setInteger(MediaFormat.KEY_COLOR_FORMAT,
                     MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible);
-            format.setInteger(MediaFormat.KEY_BIT_RATE, 5_000_000);
+            format.setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000);
             format.setInteger(MediaFormat.KEY_FRAME_RATE, FPS);
             format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1);
 
