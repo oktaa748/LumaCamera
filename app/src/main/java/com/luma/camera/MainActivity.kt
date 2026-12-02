@@ -2641,10 +2641,22 @@ private fun LumaCameraApp() {
         scope.launch {
             busy = true
             if (backFlash) {
+                // Kedip 1 (pre-flash): lampu + layar putih menyala sampai exposure stabil
                 aeSettled.set(false)
-                camera?.cameraControl?.enableTorch(true)      // pre-flash
+                screenFlash = true
+                camera?.cameraControl?.enableTorch(true)
                 delay(90)
-                withTimeoutOrNull(700) { while (!aeSettled.get()) delay(15) }
+                withTimeoutOrNull(500) { while (!aeSettled.get()) delay(15) }
+                // jeda gelap singkat di antara dua kedipan
+                camera?.cameraControl?.enableTorch(false)
+                screenFlash = false
+                delay(70)
+                // Kedip 2 (flash utama): lampu + layar putih menyala lagi, lalu langsung jepret
+                aeSettled.set(false)
+                screenFlash = true
+                camera?.cameraControl?.enableTorch(true)
+                delay(60)
+                withTimeoutOrNull(250) { while (!aeSettled.get()) delay(15) }
             }
             if (frontFlash) {
                 aeSettled.set(false)
@@ -3304,8 +3316,12 @@ private fun LumaCameraApp() {
                         Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = flashAlpha)))
                     }
                     if (screenFlash) {
-                        // Retina Flash: putih hangat, bukan putih murni
-                        Box(Modifier.fillMaxSize().background(Color(0xFFFFF1DC)))
+                        // Kamera depan: putih hangat (Retina Flash). Kamera belakang: putih murni, ikut kedipan lampu.
+                        Box(
+                            Modifier.fillMaxSize().background(
+                                if (facing == CameraSelector.LENS_FACING_FRONT) Color(0xFFFFF1DC) else Color.White
+                            )
+                        )
                     }
 
                     // ===== MENU PANEL (liquid glass, on/off beranimasi) =====
