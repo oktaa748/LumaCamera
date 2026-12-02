@@ -122,6 +122,7 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.drawOutline
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -196,35 +197,60 @@ private fun Modifier.liquidGlass(
     light: Float = 1f
 ): Modifier {
     if (!LocalGlass.current) {
-        // mode non-glass: solid gelap, tanpa efek kilau
         return this.clip(shape)
             .background(Color(0xE61C1C1E))
             .border(1.dp, Color.White.copy(.12f), shape)
     }
     return this
         .clip(shape)
-        .background(Color.Black.copy(alpha = dark))
+        // badan kaca: hampir bening, sedikit peredam saja supaya ikon/teks tetap terbaca
+        .background(Color.Black.copy(alpha = dark * .7f))
         .background(
             Brush.verticalGradient(
-                listOf(Color.White.copy(.26f * light), Color.White.copy(.07f * light))
-            )
-        )
-        .drawBehind {
-            drawRect(
-                Brush.radialGradient(
-                    listOf(Color.White.copy(.28f * light), Color.Transparent),
-                    center = Offset(size.width * .22f, 0f),
-                    radius = size.maxDimension * .9f
+                listOf(
+                    Color.White.copy(.10f * light),
+                    Color.White.copy(.02f * light),
+                    Color.White.copy(.07f * light)
                 )
             )
-        }
-        .border(
-            1.dp,
-            Brush.linearGradient(
-                listOf(Color.White.copy(.70f), Color.White.copy(.10f), Color.White.copy(.35f))
-            ),
-            shape
         )
+        .drawWithContent {
+            drawContent()
+            val outline = shape.createOutline(size, layoutDirection, this)
+            val diag = Offset(size.width, size.height)
+
+            // pantulan cahaya lembut di bagian atas
+            drawRect(
+                Brush.verticalGradient(
+                    listOf(Color.White.copy(.20f * light), Color.Transparent),
+                    endY = size.height * .45f
+                )
+            )
+            // pendar tepi bagian dalam (kesan ketebalan kaca)
+            drawOutline(
+                outline,
+                Brush.linearGradient(
+                    0f to Color.White.copy(.55f * light),
+                    .5f to Color.Transparent,
+                    1f to Color.White.copy(.35f * light),
+                    start = Offset.Zero, end = diag
+                ),
+                alpha = .35f,
+                style = Stroke(width = 10.dp.toPx())
+            )
+            // tepi spekular tajam: terang di sudut kiri-atas dan kanan-bawah, redup di tengah
+            drawOutline(
+                outline,
+                Brush.linearGradient(
+                    0f to Color.White.copy(.95f * light),
+                    .28f to Color.White.copy(.12f),
+                    .72f to Color.White.copy(.12f),
+                    1f to Color.White.copy(.65f * light),
+                    start = Offset.Zero, end = diag
+                ),
+                style = Stroke(width = 2.6.dp.toPx())
+            )
+        }
 }
 
 @Composable
@@ -386,7 +412,8 @@ private data class LensInfo(
     val id: String,
     val factor: Float,
     val maxZoom: Float,
-    val parentId: String? = null
+    val parentId: String? = null,
+    val minZoom: Float = 1f
 )
 
 /** macro = kamera macro khusus (mis. 2 MP, fokus sangat dekat) bila ada; tidak ikut jadi tombol zoom. */
@@ -476,13 +503,17 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
             mainCh.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.lower
         } else null
         val mainMin = min(zs?.minZoomRatio ?: 1f, zrLow ?: 1f)
-        val mainMax = zs?.maxZoomRatio ?: 1f
+        val zrUp = if (Build.VERSION.SDK_INT >= 30) {
+            mainCh.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)?.upper
+        } else null
+        val digital = mainCh.get(CameraCharacteristics.SCALER_AVAILABLE_MAX_DIGITAL_ZOOM)
+        val mainMax = zs?.maxZoomRatio ?: zrUp ?: digital ?: 1f
         notes.appendLine(
             "Kamera utama id $mainId · zoom CameraX ${zs?.let { zl(it.minZoomRatio) } ?: "?"}–${zl(mainMax)}" +
                 " · zoom Camera2 ${zrLow?.let { zl(it) } ?: "-"}"
         )
 
-        val lenses = mutableListOf(LensInfo(mainId, 1f, mainMax))
+        val lenses = mutableListOf(LensInfo(mainId, 1f, mainMax, null, min(mainMin, 1f)))
         val stops = sortedSetOf(1f)
         var macro: LensInfo? = null
 
@@ -525,11 +556,11 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
                 val minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
                 notes.appendLine("Fisik $pid: ${zl(snapped)}x · ${String.format(Locale.US, "%.0f", megapixels(ch))}MP")
                 // kamera macro khusus: resolusi kecil, fokus sangat dekat (≥ 8 dioptri ≈ ≤ 12 cm)
-                if (macro == null && canPhysical && minFocus >= 8f && megapixels(ch) <= 5.5f && f in .7f..2.6f) {
+                if (macro == null && canPhysical && minFocus >= 8f && megapixels(ch) <= 5.5f && f in .8f..2.6f) {
                     macro = LensInfo(pid, 1f, 1f, mainId)
                     continue
                 }
-                if (f in .85f..1.4f || megapixels(ch) < 5f) continue
+                if (f in .85f..1.4f || megapixels(ch) < 1.5f || (f >= .85f && megapixels(ch) < 5f)) continue
                 stops.add(snapped)
                 // ultrawide yang benar-benar TIDAK terjangkau lewat zoom ratio → buka lensa fisiknya
                 if (f < 1f && !uwByZoom && canPhysical &&
@@ -558,11 +589,11 @@ private fun detectLensPlan(context: Context, provider: ProcessCameraProvider): L
                 val snapped = Math.round(f * 10f) / 10f
                 val minFocus = ch.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
                 notes.appendLine("Kamera terpisah id $id: ${zl(snapped)}x · ${String.format(Locale.US, "%.0f", megapixels(ch))}MP")
-                if (macro == null && minFocus >= 8f && megapixels(ch) <= 5.5f && f in .7f..2.6f) {
+                if (macro == null && minFocus >= 8f && megapixels(ch) <= 5.5f && f in .8f..2.6f) {
                     macro = LensInfo(id, 1f, info.zoomState.value?.maxZoomRatio ?: 1f)
                     continue
                 }
-                if (f in .85f..1.4f || megapixels(ch) < 5f) continue
+                if (f in .85f..1.4f || megapixels(ch) < 1.5f || (f >= .85f && megapixels(ch) < 5f)) continue
                 if (lenses.none { abs(it.factor - snapped) < .15f }) {
                     lenses.add(LensInfo(id, snapped, info.zoomState.value?.maxZoomRatio ?: 1f))
                     stops.add(snapped)
@@ -1900,7 +1931,7 @@ private fun LumaCameraApp() {
     val multiLens = facing == CameraSelector.LENS_FACING_BACK && backLenses.size >= 2
     val mainLens = backLenses.minByOrNull { abs(it.factor - 1f) }
     val currentLens = backLenses.firstOrNull { it.id == currentLensId } ?: mainLens
-    val userMin = if (multiLens) backLenses.first().factor else minZoom
+    val userMin = if (multiLens) backLenses.minOf { it.factor * it.minZoom } else minZoom
     val userMax = if (multiLens) {
         backLenses.maxOf { it.factor * it.maxZoom }.coerceAtMost(20f)
     } else maxZoom
@@ -1921,8 +1952,15 @@ private fun LumaCameraApp() {
         }
     }
 
-    val blurR by animateDpAsState(if (menuOpen) 22.dp else 0.dp, tween(350), label = "blur")
-    val dimA by animateFloatAsState(if (menuOpen) .28f else 0f, tween(300), label = "dim")
+    // Saat menyetel Filter/Palette/Exposure/Styles, preview harus jernih supaya perubahan warna terlihat langsung
+    val liveAdjust = menuOpen && menuPage != "main"
+
+    val blurR by animateDpAsState(
+        if (menuOpen && !liveAdjust && !glass) 14.dp else 0.dp, tween(350), label = "blur"
+    )
+    val dimA by animateFloatAsState(
+        if (menuOpen && !liveAdjust) .18f else 0f, tween(300), label = "dim"
+    )
     val controlsAlpha by animateFloatAsState(if (menuOpen) 0f else 1f, tween(220), label = "ctrl")
     val snapAlpha by animateFloatAsState(
         if (snapshotShow) 1f else 0f,
@@ -2109,7 +2147,7 @@ private fun LumaCameraApp() {
             status = "MACRO OFF"
             return
         }
-        val uwFactor = if (multiLens) backLenses.first().factor else minZoom
+        val uwFactor = userMin
         val hasUw = uwFactor < .95f
         val af = camera?.let { afMacroSupported(it) } == true
         when {
@@ -2291,6 +2329,15 @@ private fun LumaCameraApp() {
                 val zs = bound.cameraInfo.zoomState.value
                 val minZ = zs?.minZoomRatio ?: 1f
                 val maxZ = zs?.maxZoomRatio ?: 1f
+                if (facing == CameraSelector.LENS_FACING_BACK && minZ < .95f && macroCam == null &&
+                    (lens == null || abs(lens.factor - 1f) < .05f)
+                ) {
+                    val uw = (Math.round(minZ * 10f) / 10f).coerceAtLeast(.5f)
+                    if (opticalStops.none { abs(it - uw) < .05f }) opticalStops = (opticalStops + uw).sorted()
+                    if (lens != null && lens.minZoom > minZ + .01f) {
+                        backLenses = backLenses.map { if (it.id == lens.id) it.copy(minZoom = minZ) else it }
+                    }
+                }
                 val zNow = zoomAnim.value
                 val camZoom = if (lens != null) zNow / lens.factor else zNow
                 bound.cameraControl.setZoomRatio(camZoom.coerceIn(minZ, maxZ))
@@ -3109,7 +3156,7 @@ private fun LumaCameraApp() {
                                 raw.add(1f)
                                 if (userMax >= 2f && raw.none { abs(it - 2f) < .3f }) raw.add(2f)
                                 if (!multiLens && maxZoom >= 5f && raw.none { it >= 4f }) raw.add(5f)
-                                raw.filter { it >= userMin - .01f && it <= userMax + .01f }
+                                raw.filter { it >= userMin - .06f && it <= userMax + .01f }
                                     .map { Math.round(it * 10f) / 10f }
                                     .distinct()
                                     .sorted()
@@ -3414,7 +3461,7 @@ private fun LumaCameraApp() {
                             Modifier.fillMaxWidth()
                                 .navigationBarsPadding()
                                 .padding(horizontal = 14.dp, vertical = 14.dp)
-                                .liquidGlass(RoundedCornerShape(34.dp), dark = .50f, light = .75f)
+                                .liquidGlass(RoundedCornerShape(34.dp), dark = if (menuPage == "main") .50f else .38f, light = .75f)
                                 .pointerInput(Unit) { detectTapGestures { } }
                                 .padding(horizontal = 12.dp, vertical = 18.dp)
                         ) {
