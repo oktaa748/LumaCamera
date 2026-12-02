@@ -2710,19 +2710,16 @@ private fun LumaCameraApp() {
         scope.launch {
             busy = true
             if (backFlash) {
-                // Kedip 1 (pre-flash): lampu + layar putih menyala sampai exposure stabil
+                // Kedip 1 (pre-flash): hanya lampu belakang, layar TIDAK ikut putih
                 aeSettled.set(false)
-                screenFlash = true
                 camera?.cameraControl?.enableTorch(true)
                 delay(90)
                 withTimeoutOrNull(500) { while (!aeSettled.get()) delay(15) }
                 // jeda gelap singkat di antara dua kedipan
                 camera?.cameraControl?.enableTorch(false)
-                screenFlash = false
                 delay(70)
-                // Kedip 2 (flash utama): lampu + layar putih menyala lagi, lalu langsung jepret
+                // Kedip 2 (flash utama): lampu menyala lagi, lalu langsung jepret
                 aeSettled.set(false)
-                screenFlash = true
                 camera?.cameraControl?.enableTorch(true)
                 delay(60)
                 withTimeoutOrNull(250) { while (!aeSettled.get()) delay(15) }
@@ -2733,7 +2730,8 @@ private fun LumaCameraApp() {
                 delay(120)
                 withTimeoutOrNull(600) { while (!aeSettled.get()) delay(15) }
             }
-            flashTarget = if (backFlash || frontFlash) .95f else .5f
+            // kilat putih di layar hanya untuk flash depan; flash belakang cukup lampunya, layar tetap normal
+            flashTarget = if (frontFlash) .95f else if (backFlash) 0f else .5f
 
             val markNs = System.nanoTime()
             val shots = ArrayList<CapturedPhoto>()
@@ -3385,12 +3383,8 @@ private fun LumaCameraApp() {
                         Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = flashAlpha)))
                     }
                     if (screenFlash) {
-                        // Kamera depan: putih hangat (Retina Flash). Kamera belakang: putih murni, ikut kedipan lampu.
-                        Box(
-                            Modifier.fillMaxSize().background(
-                                if (facing == CameraSelector.LENS_FACING_FRONT) Color(0xFFFFF1DC) else Color.White
-                            )
-                        )
+                        // Retina Flash: hanya kamera depan (putih hangat)
+                        Box(Modifier.fillMaxSize().background(Color(0xFFFFF1DC)))
                     }
 
                     // ===== MENU PANEL (liquid glass, on/off beranimasi) =====
