@@ -1,6 +1,7 @@
 package com.luma.camera
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
@@ -18,13 +19,19 @@ import android.graphics.RadialGradient
 import android.graphics.Rect
 import android.graphics.Shader
 import android.graphics.YuvImage
+import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
+import android.hardware.camera2.CaptureResult
+import android.hardware.camera2.TotalCaptureResult
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
+import android.media.MediaRecorder
 import android.os.Build
 import android.os.Bundle
 import android.provider.MediaStore
@@ -36,6 +43,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 
 import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
+import androidx.camera.camera2.interop.Camera2Interop
 import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.camera2.interop.ExperimentalCamera2Interop
 import androidx.camera.core.Camera
@@ -47,6 +55,9 @@ import androidx.camera.core.ImageCapture
 import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
+import androidx.camera.core.resolutionselector.AspectRatioStrategy
+import androidx.camera.core.resolutionselector.ResolutionSelector
+import androidx.camera.core.resolutionselector.ResolutionStrategy
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.video.FallbackStrategy
 import androidx.camera.video.MediaStoreOutputOptions
@@ -126,6 +137,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.Observer
 import androidx.lifecycle.compose.LocalLifecycleOwner
 
@@ -136,6 +149,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 import com.google.android.gms.tasks.Tasks
 import com.google.mlkit.vision.common.InputImage
@@ -143,6 +157,8 @@ import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.text.SimpleDateFormat
 import java.util.Locale
 import java.util.concurrent.TimeUnit
@@ -158,7 +174,8 @@ private val LumaGold = Color(0xFFD9B64D)
 private val LumaDarkText = Color(0xFF20232A)
 private val IosYellow = Color(0xFFFFD60A)
 
-private const val LIVE_FPS = 15
+// Foto Live ala iPhone: 30 fps, 1,5 detik sebelum + 1,5 detik sesudah jepret (total 3 detik) dengan suara
+private const val LIVE_FPS = 30
 
 private fun stamp(): String =
     SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(System.currentTimeMillis())
@@ -562,6 +579,21 @@ private fun dumpCameras(context: Context): String {
             sb.appendLine("  logicalMultiCamera=$logical · zoom=${zr?.lower ?: "-"}–${zr?.upper ?: "-"}")
             sb.appendLine("  sensor=${sensor?.width ?: "-"}x${sensor?.height ?: "-"}mm · pixels=${pixels?.width ?: "-"}x${pixels?.height ?: "-"} · minFocus=$minFocus")
             sb.appendLine("  physicalCameraIds=${if (phys.isEmpty()) "[]" else phys.joinToString(prefix = "[", postfix = "]")}")
+
+            // ukuran JPEG terbesar yang diizinkan sistem ke aplikasi pihak ketiga
+            try {
+                val smap = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+                val mj = smap?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height }
+                sb.appendLine("  JPEG max normal=${mj?.let { "${it.width}x${it.height}" } ?: "-"}")
+                if (Build.VERSION.SDK_INT >= 31) {
+                    val mm = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP_MAXIMUM_RESOLUTION)
+                        ?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height }
+                    sb.appendLine("  JPEG max sensor=${mm?.let { "${it.width}x${it.height}" } ?: "tidak diekspos"}")
+                }
+            } catch (_: Exception) {
+                sb.appendLine("  JPEG max: tidak terbaca")
+            }
+
             for (p in phys) {
                 try {
                     val pc = mgr.getCameraCharacteristics(p)
@@ -675,9 +707,17 @@ private fun qualityOf(label: String): Quality = when (label) {
     else -> Quality.FHD
 }
 
-// ───────────────────────── Motion Photo (sebelum + sesudah shutter) ─────────────────────────
+/** Bitrate video target per kualitas (supaya hasil tidak dikompresi terlalu keras). */
+private fun videoBitrate(q: String): Int = when (q) {
+    "4K" -> 50_000_000
+    "1080p" -> 20_000_000
+    "720p" -> 10_000_000
+    else -> 4_000_000
+}
 
-/** Buffer cincin berisi ±5 detik frame (JPEG kecil, ~15 fps) dari ImageAnalysis. */
+// ───────────────────────── Foto Live (3 detik, 30 fps, dengan suara) ─────────────────────────
+
+/** Buffer cincin berisi ±5 detik frame (JPEG kecil, hingga 30 fps) dari ImageAnalysis. */
 private class FrameRing {
     class Frame(val tNs: Long, val jpeg: ByteArray)
 
@@ -711,6 +751,146 @@ private class FrameRing {
 
     fun snapshot(fromNs: Long, toNs: Long): List<Frame> =
         synchronized(frames) { frames.filter { it.tNs in fromNs..toNs } }
+}
+
+/** Perekam suara berjalan terus (cincin ±6 detik) selama LIVE aktif, supaya suara sebelum jepret ikut terekam. */
+private class AudioRing {
+    private val rate = 44100
+    private val buf = ShortArray(rate * 6)
+    private var written = 0L
+    private var t0Ns = 0L
+    @Volatile private var running = false
+    @Volatile private var gen = 0
+
+    @SuppressLint("MissingPermission")
+    fun start() {
+        if (running) return
+        val min = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        if (min <= 0) return
+        val rec = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.CAMCORDER, rate, AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT, min * 2
+            )
+        } catch (_: Throwable) {
+            return
+        }
+        if (rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec.release()
+            return
+        }
+        gen += 1
+        val my = gen
+        running = true
+        Thread {
+            val tmp = ShortArray(2048)
+            try {
+                rec.startRecording()
+                synchronized(this) {
+                    written = 0L
+                    t0Ns = System.nanoTime()
+                }
+                while (running && gen == my) {
+                    val n = rec.read(tmp, 0, tmp.size)
+                    if (n > 0) {
+                        synchronized(this) {
+                            for (i in 0 until n) buf[((written + i) % buf.size).toInt()] = tmp[i]
+                            written += n
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+            } finally {
+                try { rec.stop() } catch (_: Throwable) {}
+                rec.release()
+            }
+        }.also { it.isDaemon = true }.start()
+    }
+
+    fun stop() {
+        running = false
+    }
+
+    /** Potongan PCM antara dua waktu (nanodetik, jam System.nanoTime); null bila terlalu pendek. */
+    fun slice(fromNs: Long, toNs: Long): ShortArray? = synchronized(this) {
+        val oldest = max(0L, written - buf.size)
+        val s = max(oldest, (fromNs - t0Ns) * rate / 1_000_000_000L)
+        val e = min(written, (toNs - t0Ns) * rate / 1_000_000_000L)
+        if (e - s < rate / 4) return null
+        ShortArray((e - s).toInt()) { buf[((s + it) % buf.size).toInt()] }
+    }
+}
+
+private class AacResult(
+    val format: MediaFormat,
+    val samples: List<Pair<ByteArray, MediaCodec.BufferInfo>>
+)
+
+private fun encodeAac(pcm: ShortArray, rate: Int): AacResult? {
+    var codec: MediaCodec? = null
+    try {
+        val fmt = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, 1).apply {
+            setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC)
+            setInteger(MediaFormat.KEY_BIT_RATE, 96_000)
+            setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+        }
+        val enc = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC)
+        codec = enc
+        enc.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+        enc.start()
+        val out = ArrayList<Pair<ByteArray, MediaCodec.BufferInfo>>()
+        var outFmt: MediaFormat? = null
+        val info = MediaCodec.BufferInfo()
+        var pos = 0
+        var inDone = false
+        var outDone = false
+        while (!outDone) {
+            if (!inDone) {
+                val ii = enc.dequeueInputBuffer(10_000)
+                if (ii >= 0) {
+                    val ib = enc.getInputBuffer(ii)
+                    if (ib != null) {
+                        ib.clear()
+                        ib.order(ByteOrder.LITTLE_ENDIAN)
+                        val n = min(pcm.size - pos, ib.capacity() / 2)
+                        val pts = pos * 1_000_000L / rate
+                        if (n <= 0) {
+                            enc.queueInputBuffer(ii, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inDone = true
+                        } else {
+                            for (i in 0 until n) ib.putShort(pcm[pos + i])
+                            enc.queueInputBuffer(ii, 0, n * 2, pts, 0)
+                            pos += n
+                        }
+                    }
+                }
+            }
+            val oi = enc.dequeueOutputBuffer(info, 10_000)
+            if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                outFmt = enc.outputFormat
+            } else if (oi >= 0) {
+                val b = enc.getOutputBuffer(oi)
+                if (b != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                    b.position(info.offset)
+                    b.limit(info.offset + info.size)
+                    val bytes = ByteArray(info.size)
+                    b.get(bytes)
+                    val bi = MediaCodec.BufferInfo()
+                    bi.set(0, bytes.size, info.presentationTimeUs, info.flags)
+                    out.add(bytes to bi)
+                }
+                enc.releaseOutputBuffer(oi, false)
+                if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outDone = true
+            }
+        }
+        val f = outFmt ?: return null
+        return AacResult(f, out)
+    } catch (_: Throwable) {
+        return null
+    } finally {
+        try { codec?.stop() } catch (_: Exception) {}
+        try { codec?.release() } catch (_: Exception) {}
+    }
 }
 
 private fun yuvToNv21(img: ImageProxy): ByteArray {
@@ -769,9 +949,14 @@ private fun fillYuv(image: android.media.Image, bmp: Bitmap) {
     }
 }
 
+/**
+ * Encode frame jadi MP4. Timestamp frame diambil dari waktu asli (bukan dianggap mulus 30 fps),
+ * jadi kecepatan putar tetap benar walau ada frame yang terlewat. Bila `audio` ada, track suara ikut ditulis.
+ */
 private fun encodeFramesToMp4(
     frames: List<FrameRing.Frame>, w: Int, h: Int, rotation: Int, out: File,
-    corrections: List<Pair<Float, Float>>? = null
+    corrections: List<Pair<Float, Float>>? = null,
+    audio: AacResult? = null
 ): Boolean {
     var codec: MediaCodec? = null
     var muxer: MediaMuxer? = null
@@ -779,7 +964,7 @@ private fun encodeFramesToMp4(
     try {
         val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, w, h).apply {
             setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatYUV420Flexible)
-            setInteger(MediaFormat.KEY_BIT_RATE, 5_000_000)
+            setInteger(MediaFormat.KEY_BIT_RATE, 8_000_000)
             setInteger(MediaFormat.KEY_FRAME_RATE, LIVE_FPS)
             setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
         }
@@ -793,7 +978,13 @@ private fun encodeFramesToMp4(
 
         val info = MediaCodec.BufferInfo()
         val frameUs = 1_000_000L / LIVE_FPS
+        val t0 = frames.first().tNs
+        fun ptsOf(i: Int): Long =
+            if (i < frames.size) (frames[i].tNs - t0) / 1000L
+            else (frames.last().tNs - t0) / 1000L + frameUs
+
         var track = -1
+        var aTrack = -1
         var idx = 0
         var inDone = false
         var outDone = false
@@ -802,7 +993,7 @@ private fun encodeFramesToMp4(
                 val ii = enc.dequeueInputBuffer(10_000)
                 if (ii >= 0) {
                     if (idx >= frames.size) {
-                        enc.queueInputBuffer(ii, 0, 0, idx * frameUs, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        enc.queueInputBuffer(ii, 0, 0, ptsOf(idx), MediaCodec.BUFFER_FLAG_END_OF_STREAM)
                         inDone = true
                     } else {
                         val jpg = frames[idx].jpeg
@@ -819,7 +1010,7 @@ private fun encodeFramesToMp4(
                         if (use != null && img != null && use.width == w && use.height == h) fillYuv(img, use)
                         if (use !== bmp) use?.recycle()
                         bmp?.recycle()
-                        enc.queueInputBuffer(ii, 0, w * h * 3 / 2, idx * frameUs, 0)
+                        enc.queueInputBuffer(ii, 0, w * h * 3 / 2, ptsOf(idx), 0)
                         idx++
                     }
                 }
@@ -827,6 +1018,7 @@ private fun encodeFramesToMp4(
             val oi = enc.dequeueOutputBuffer(info, 10_000)
             if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                 track = mux.addTrack(enc.outputFormat)
+                if (audio != null) aTrack = mux.addTrack(audio.format)
                 mux.start()
                 started = true
             } else if (oi >= 0) {
@@ -839,6 +1031,11 @@ private fun encodeFramesToMp4(
                 }
                 enc.releaseOutputBuffer(oi, false)
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) outDone = true
+            }
+        }
+        if (started && audio != null && aTrack >= 0) {
+            for ((bytes, bi) in audio.samples) {
+                mux.writeSampleData(aTrack, ByteBuffer.wrap(bytes), bi)
             }
         }
         return started
@@ -913,6 +1110,65 @@ private fun captureOf(img: ImageProxy): CapturedPhoto? = try {
     CapturedPhoto(bytes, img.imageInfo.rotationDegrees, Rect(img.cropRect))
 } catch (_: Exception) {
     null
+}
+
+/** Apakah JPEG hasil jepretan utuh (tanpa crop dari CameraX)? Bila ya dan tanpa filter, file bisa disimpan apa adanya. */
+private fun isFullFrame(p: CapturedPhoto): Boolean {
+    val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(p.jpeg, 0, p.jpeg.size, b)
+    if (b.outWidth <= 0 || b.outHeight <= 0) return false
+    val cr = p.crop
+    return cr.width() <= 0 || cr.height() <= 0 || (cr.width() >= b.outWidth && cr.height() >= b.outHeight)
+}
+
+/** Simpan orientasi lewat EXIF (tanpa decode ulang), supaya foto resolusi penuh tidak perlu diproses jadi Bitmap. */
+private fun fixOrientation(context: Context, p: CapturedPhoto): ByteArray {
+    if (p.rotation == 0) return p.jpeg
+    val tmp = File.createTempFile("luma_raw", ".jpg", context.cacheDir)
+    return try {
+        tmp.writeBytes(p.jpeg)
+        val ex = android.media.ExifInterface(tmp.absolutePath)
+        val cur = ex.getAttributeInt(
+            android.media.ExifInterface.TAG_ORIENTATION,
+            android.media.ExifInterface.ORIENTATION_UNDEFINED
+        )
+        if (cur == android.media.ExifInterface.ORIENTATION_UNDEFINED ||
+            cur == android.media.ExifInterface.ORIENTATION_NORMAL
+        ) {
+            val o = when (p.rotation) {
+                90 -> android.media.ExifInterface.ORIENTATION_ROTATE_90
+                180 -> android.media.ExifInterface.ORIENTATION_ROTATE_180
+                270 -> android.media.ExifInterface.ORIENTATION_ROTATE_270
+                else -> android.media.ExifInterface.ORIENTATION_NORMAL
+            }
+            ex.setAttribute(android.media.ExifInterface.TAG_ORIENTATION, o.toString())
+            ex.saveAttributes()
+            tmp.readBytes()
+        } else p.jpeg
+    } catch (_: Throwable) {
+        p.jpeg
+    } finally {
+        tmp.delete()
+    }
+}
+
+/** Thumbnail kecil untuk kotak galeri (decode berskala, ringan di memori). */
+private fun thumbOf(p: CapturedPhoto): Bitmap? {
+    val b = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(p.jpeg, 0, p.jpeg.size, b)
+    if (b.outWidth <= 0 || b.outHeight <= 0) return null
+    var s = 1
+    while (max(b.outWidth, b.outHeight) / s > 640) s *= 2
+    val bmp = BitmapFactory.decodeByteArray(
+        p.jpeg, 0, p.jpeg.size, BitmapFactory.Options().apply { inSampleSize = s }
+    ) ?: return null
+    if (p.rotation == 0) return bmp
+    val rotated = Bitmap.createBitmap(
+        bmp, 0, 0, bmp.width, bmp.height,
+        Matrix().apply { postRotate(p.rotation.toFloat()) }, true
+    )
+    if (rotated !== bmp) bmp.recycle()
+    return rotated
 }
 
 /** Decode JPEG dengan batas jumlah piksel (agar sensor 50–200 MP tidak membuat HP entry kehabisan memori). */
@@ -1112,7 +1368,7 @@ private fun stabilizationPath(frames: List<FrameRing.Frame>, frameW: Int, frameH
     }
     val k = frameW / 180f
     val limit = (STAB_ZOOM - 1f) / 2f * min(frameW, frameH) * .9f
-    val win = 7
+    val win = 12   // jendela penghalusan (frame); lebih besar karena sekarang 30 fps
     return List(n) { i ->
         val a = max(0, i - win)
         val b = min(n - 1, i + win)
@@ -1371,6 +1627,7 @@ class MainActivity : ComponentActivity() {
 
 // ───────────────────────── App ─────────────────────────
 
+@OptIn(ExperimentalCamera2Interop::class)
 @Composable
 private fun LumaCameraApp() {
     val context = LocalContext.current
@@ -1379,9 +1636,28 @@ private fun LumaCameraApp() {
     val analysisExecutor = remember { java.util.concurrent.Executors.newSingleThreadExecutor() }
     DisposableEffect(Unit) { onDispose { analysisExecutor.shutdown() } }
     val ring = remember { FrameRing() }
+    val audioRing = remember { AudioRing() }
     val prefs = remember { context.getSharedPreferences("luma_settings", 0) }
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
+
+    // Pemantau AE (auto exposure): dipakai flash ala iPhone untuk menunggu exposure stabil sebelum jepret
+    val aeSettled = remember { java.util.concurrent.atomic.AtomicBoolean(false) }
+    val aeCallback = remember {
+        object : CameraCaptureSession.CaptureCallback() {
+            override fun onCaptureCompleted(
+                session: CameraCaptureSession,
+                request: CaptureRequest,
+                result: TotalCaptureResult
+            ) {
+                val s = result.get(CaptureResult.CONTROL_AE_STATE)
+                aeSettled.set(
+                    s == CaptureResult.CONTROL_AE_STATE_CONVERGED ||
+                        s == CaptureResult.CONTROL_AE_STATE_LOCKED
+                )
+            }
+        }
+    }
 
     val configStore = remember { LumaConfigStore(context) }
     var activeConfig by remember { mutableStateOf(configStore.active()) }
@@ -1481,6 +1757,7 @@ private fun LumaCameraApp() {
     var exposure by remember { mutableIntStateOf(0) }
     var ratio by remember { mutableStateOf("3:4") }
     var quality by remember { mutableStateOf("1080p") }
+    var qualityPicked by remember { mutableStateOf(false) }   // false = otomatis pakai kualitas video tertinggi
     var videoQualities by remember { mutableStateOf(listOf("1080p", "720p")) }
     var filter by remember { mutableStateOf(PhotoFilter.ORIGINAL) }
     var perfMode by remember { mutableStateOf(prefs.getString("perf_mode", "auto") ?: "auto") }
@@ -1525,6 +1802,21 @@ private fun LumaCameraApp() {
     var switching by remember { mutableStateOf(false) }
     var snapshot by remember { mutableStateOf<Bitmap?>(null) }
     var snapshotShow by remember { mutableStateOf(false) }
+
+    // Perekam suara Foto Live: hanya jalan saat LIVE aktif, bukan sedang video, dan aplikasi terlihat
+    DisposableEffect(livePhotoClip, audioGranted, isRecording, mode, lifecycle) {
+        val want = livePhotoClip && audioGranted && !isRecording && mode != ShootMode.VIDEO
+        val obs = LifecycleEventObserver { _, e ->
+            if (e == Lifecycle.Event.ON_STOP) audioRing.stop()
+            else if (e == Lifecycle.Event.ON_START && want) audioRing.start()
+        }
+        lifecycle.lifecycle.addObserver(obs)
+        if (want) audioRing.start() else audioRing.stop()
+        onDispose {
+            lifecycle.lifecycle.removeObserver(obs)
+            audioRing.stop()
+        }
+    }
 
     val previewView = remember {
         PreviewView(context).apply {
@@ -1671,12 +1963,13 @@ private fun LumaCameraApp() {
         }
     }
 
-    // Flash ON memakai "flash kilat" (torch singkat) agar tanpa jeda pre-flash; AUTO diserahkan ke CameraX.
+    // Flash ala iPhone (kamera belakang): pre-flash lewat torch sampai exposure stabil → jepret → flash langsung mati.
+    // Karena itu ON dan AUTO sama-sama ditangani aplikasi (torch) selama "Flash kilat" aktif, bukan oleh CameraX.
     fun imageFlash(): Int =
         if (facing != CameraSelector.LENS_FACING_BACK) ImageCapture.FLASH_MODE_OFF
         else when (flashMode) {
             FlashMode.OFF -> ImageCapture.FLASH_MODE_OFF
-            FlashMode.AUTO -> ImageCapture.FLASH_MODE_AUTO
+            FlashMode.AUTO -> if (fastFlash) ImageCapture.FLASH_MODE_OFF else ImageCapture.FLASH_MODE_AUTO
             FlashMode.ON -> if (fastFlash) ImageCapture.FLASH_MODE_OFF else ImageCapture.FLASH_MODE_ON
         }
 
@@ -1692,6 +1985,18 @@ private fun LumaCameraApp() {
 
     fun onFlashClick() {
         if (mode == ShootMode.VIDEO) setTorch(!torch) else cyclePhotoFlash()
+    }
+
+    // Tombol LIVE: minta izin mikrofon bila belum ada supaya Foto Live punya suara
+    fun toggleLive() {
+        if (!liveSupported) {
+            status = tr("LIVE TIDAK DIDUKUNG", "LIVE NOT SUPPORTED")
+            return
+        }
+        livePhotoClip = !livePhotoClip
+        if (livePhotoClip && !audioGranted) {
+            permissionLauncher.launch(arrayOf(Manifest.permission.RECORD_AUDIO))
+        }
     }
 
     fun focusAt(x: Float, y: Float, lock: Boolean) {
@@ -1782,23 +2087,41 @@ private fun LumaCameraApp() {
                 val provider = future.get()
                 val selector = buildSelector(facing, lens)
 
-                fun attempt(stab: Boolean): BoundSet {
-                    val preview = Preview.Builder().build().also {
+                // hiRes = izinkan mode resolusi maksimum sensor (CameraX 1.4+); gagal → dicoba tanpa itu
+                fun attempt(stab: Boolean, hiRes: Boolean): BoundSet {
+                    val previewBuilder = Preview.Builder()
+                    try {
+                        Camera2Interop.Extender(previewBuilder).setSessionCaptureCallback(aeCallback)
+                    } catch (_: Throwable) {
+                    }
+                    val preview = previewBuilder.build().also {
                         it.setSurfaceProvider(previewView.surfaceProvider)
                     }
 
+                    // Foto: resolusi tertinggi yang diizinkan perangkat pada rasio terpilih
+                    val resolution = ResolutionSelector.Builder()
+                        .setAspectRatioStrategy(
+                            if (ratio == "9:16") AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY
+                            else AspectRatioStrategy.RATIO_4_3_FALLBACK_AUTO_STRATEGY
+                        )
+                        .setResolutionStrategy(ResolutionStrategy.HIGHEST_AVAILABLE_STRATEGY)
+                        .apply {
+                            if (hiRes) {
+                                setAllowedResolutionMode(
+                                    ResolutionSelector.PREFER_HIGHER_RESOLUTION_OVER_CAPTURE_RATE
+                                )
+                            }
+                        }
+                        .build()
+
                     val image = ImageCapture.Builder()
-                        .setCaptureMode(
-                            if (mode == ShootMode.HD) ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY
-                            else ImageCapture.CAPTURE_MODE_MINIMIZE_LATENCY
-                        )
-                        .setTargetAspectRatio(
-                            if (ratio == "9:16") androidx.camera.core.AspectRatio.RATIO_16_9
-                            else androidx.camera.core.AspectRatio.RATIO_4_3
-                        )
+                        .setCaptureMode(ImageCapture.CAPTURE_MODE_MAXIMIZE_QUALITY)
+                        .setResolutionSelector(resolution)
+                        .setJpegQuality(100)
                         .setFlashMode(imageFlash())
                         .build()
 
+                    // Video: kualitas terpilih (default tertinggi) dengan bitrate tinggi
                     val recorder = Recorder.Builder()
                         .setQualitySelector(
                             QualitySelector.from(
@@ -1806,6 +2129,7 @@ private fun LumaCameraApp() {
                                 FallbackStrategy.lowerQualityOrHigherThan(Quality.SD)
                             )
                         )
+                        .setTargetVideoEncodingBitRate(videoBitrate(quality))
                         .build()
                     val videoBuilder = VideoCapture.Builder(recorder)
                     val stabApplied = stab && setBoolSafe(videoBuilder, "setVideoStabilizationEnabled", true)
@@ -1851,32 +2175,40 @@ private fun LumaCameraApp() {
                     })
                 }
 
-                // Coba dengan EIS CameraX; kalau perangkat menolak, ulangi tanpa EIS CameraX
-                // (EIS lalu diminta lewat Camera2 di efek stabilizer).
-                val set = if (wantStab) {
-                    try {
-                        attempt(true)
-                    } catch (_: Exception) {
-                        attempt(false)
-                    }
+                // Urutan percobaan: (EIS CameraX + resolusi maksimum) → turun bertahap bila perangkat menolak.
+                val combos = if (wantStab) {
+                    listOf(true to true, true to false, false to true, false to false)
                 } else {
-                    attempt(false)
+                    listOf(false to true, false to false)
                 }
-                val bound = set.cam
+                var lastErr: Exception? = null
+                var bs: BoundSet? = null
+                for ((s, hi) in combos) {
+                    try {
+                        bs = attempt(s, hi)
+                        break
+                    } catch (e: Exception) {
+                        lastErr = e
+                    }
+                }
+                val finalSet = bs ?: throw (lastErr ?: IllegalStateException("bind gagal"))
+                val bound = finalSet.cam
 
                 camera = bound
-                capture = set.image
-                videoCapture = set.video
+                capture = finalSet.image
+                videoCapture = finalSet.video
 
-                // kualitas video yang benar-benar didukung perangkat
+                // kualitas video yang benar-benar didukung perangkat; otomatis pilih yang tertinggi
                 val sq = try {
                     QualitySelector.getSupportedQualities(bound.cameraInfo).mapNotNull { qualityLabel(it) }
                 } catch (_: Exception) {
                     emptyList()
                 }
                 if (sq.isNotEmpty()) {
-                    videoQualities = sq
-                    if (quality !in sq) quality = if ("1080p" in sq) "1080p" else sq.first()
+                    val order = listOf("4K", "1080p", "720p", "480p")
+                    val sorted = sq.sortedBy { order.indexOf(it) }
+                    videoQualities = sorted
+                    if (!qualityPicked || quality !in sorted) quality = sorted.first()
                 }
 
                 val (o, e) = stabSupport(context, bound)
@@ -1884,7 +2216,7 @@ private fun LumaCameraApp() {
                 eisSupported = e
                 eisPath = when {
                     !e -> "-"
-                    set.stab -> "CameraX"
+                    finalSet.stab -> "CameraX"
                     else -> "Camera2"
                 }
 
@@ -1908,7 +2240,12 @@ private fun LumaCameraApp() {
                 videoCapture = null
                 switching = false
                 snapshotShow = false
-                if (wantAnalysis) {
+                if (quality == "4K") {
+                    // 4K ditolak kombinasi use case ini → turun ke 1080p, efek bind akan jalan ulang otomatis
+                    quality = "1080p"
+                    qualityPicked = true
+                    status = tr("4K TIDAK BISA DIPAKAI, PINDAH 1080p", "4K UNAVAILABLE, USING 1080p")
+                } else if (wantAnalysis) {
                     // 4 use case sekaligus tidak didukung → matikan LIVE dan bind ulang otomatis
                     liveSupported = false
                     livePhotoClip = false
@@ -2092,7 +2429,7 @@ private fun LumaCameraApp() {
             Jalur EIS aktif: $eisPath (CameraX = setVideoStabilizationEnabled, Camera2 = interop)
             Macro: ${if (macroLens != null) "kamera khusus id ${macroLens?.id}" else "via ultrawide / mode AF"}
             Performa: ${tier.name}
-            Kualitas video: ${videoQualities.joinToString()}
+            Kualitas video: ${videoQualities.joinToString()} (aktif: $quality)
             Torch: ${if (camera?.cameraInfo?.hasFlashUnit() == true) "AVAILABLE" else "NOT DETECTED"}
             LIVE: ${if (liveSupported) "didukung" else "tidak didukung"}
 
@@ -2114,13 +2451,17 @@ private fun LumaCameraApp() {
         return uri
     }
 
+    /**
+     * Foto Live ala iPhone: 1,5 detik sebelum + 1,5 detik sesudah jepret, 30 fps, dengan suara.
+     * Hasil: Motion Photo (JPEG + MP4 di satu file) yang dikenali galeri Android.
+     */
     fun finishLivePhoto(jpeg: ByteArray, markNs: Long) {
         scope.launch {
             val waitMs = (markNs + 1_500_000_000L - System.nanoTime()) / 1_000_000L + 150L
             if (waitMs > 0) delay(waitMs)
             val frames = ring.snapshot(markNs - 1_500_000_000L, markNs + 1_500_000_000L)
             val bytes = withContext(Dispatchers.Default) {
-                if (frames.size < 8) {
+                if (frames.size < 12) {
                     jpeg
                 } else {
                     val tmp = File(context.cacheDir, "luma_live_${stamp()}.mp4")
@@ -2130,15 +2471,19 @@ private fun LumaCameraApp() {
                     } catch (_: Throwable) {
                         null
                     }
-                    val ok = encodeFramesToMp4(frames, ring.w, ring.h, ring.rotation, tmp, corrections)
+                    // suara: potongan mikrofon yang sama rentang waktunya dengan frame
+                    val pcm = if (audioGranted) audioRing.slice(frames.first().tNs, frames.last().tNs) else null
+                    val aac = pcm?.let { encodeAac(it, 44100) }
+                    val ok = encodeFramesToMp4(frames, ring.w, ring.h, ring.rotation, tmp, corrections, aac)
                     if (!ok) {
                         tmp.delete()
                         jpeg
                     } else {
                         val mp4 = tmp.readBytes()
                         tmp.delete()
-                        val before = frames.count { it.tNs < markNs }
-                        buildMotionPhoto(jpeg, mp4, before * 1_000_000L / LIVE_FPS)
+                        // posisi foto utama di dalam klip (µs sejak frame pertama)
+                        val presentUs = max(0L, (markNs - frames.first().tNs) / 1000L)
+                        buildMotionPhoto(jpeg, mp4, presentUs)
                     }
                 }
             }
@@ -2175,7 +2520,7 @@ private fun LumaCameraApp() {
                     else -> looked
                 }
                 val baos = ByteArrayOutputStream()
-                finalBmp.compress(Bitmap.CompressFormat.JPEG, if (shotMode == ShootMode.HD) 100 else 95, baos)
+                finalBmp.compress(Bitmap.CompressFormat.JPEG, if (shotMode == ShootMode.HD) 100 else 98, baos)
                 val sc = 320f / max(finalBmp.width, finalBmp.height)
                 val thumb = Bitmap.createScaledBitmap(
                     finalBmp,
@@ -2212,6 +2557,51 @@ private fun LumaCameraApp() {
         }
     }
 
+    /**
+     * Jalur foto resolusi penuh: JPEG dari sensor disimpan APA ADANYA (hanya orientasi EXIF yang diset),
+     * tanpa decode → proses → compress ulang. Dipakai bila tanpa filter/efek dan hasil tidak di-crop.
+     */
+    suspend fun finishPhotoRaw(p: CapturedPhoto, markNs: Long?, shotMode: ShootMode) {
+        val (bytes, thumb) = withContext(Dispatchers.Default) {
+            fixOrientation(context, p) to thumbOf(p)
+        }
+        thumb?.let { lastPhoto = it }
+        lastMediaIsVideo = false
+        if (markNs != null) {
+            finishLivePhoto(bytes, markNs)
+            status = tr("MENYIMPAN FOTO LIVE…", "SAVING LIVE PHOTO…")
+            return
+        }
+        val uri = try {
+            withContext(Dispatchers.IO) { insertJpeg(bytes) }
+        } catch (_: Exception) {
+            null
+        }
+        status = if (uri != null) "${tr("FOTO TERSIMPAN", "PHOTO SAVED")} · ${shotMode.title}"
+        else "PHOTO PROCESS FAILED"
+    }
+
+    // Deteksi cahaya redup dari preview (untuk flash AUTO)
+    fun sceneIsDark(): Boolean = try {
+        val b = previewView.bitmap
+        if (b == null) {
+            false
+        } else {
+            val s = Bitmap.createScaledBitmap(b, 24, 32, true)
+            val px = IntArray(24 * 32)
+            s.getPixels(px, 0, 24, 0, 0, 24, 32)
+            var sum = 0L
+            for (c in px) {
+                sum += ((((c shr 16) and 255) * 77 + ((c shr 8) and 255) * 150 + (c and 255) * 29) shr 8)
+            }
+            if (s !== b) s.recycle()
+            b.recycle()
+            sum / px.size < 45
+        }
+    } catch (_: Exception) {
+        false
+    }
+
     fun doCapture() {
         val image = capture ?: run {
             status = "CAMERA NOT READY"
@@ -2220,17 +2610,22 @@ private fun LumaCameraApp() {
         if (busy) return
         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
         val shotMode = mode
-        // Flash ON = "berkedip": menyala singkat saat shutter ditekan, MATI begitu frame terambil
-        // (bukan menunggu file selesai ditulis), baru gambar diproses. Night tidak memakai flash.
-        val backFlash = facing == CameraSelector.LENS_FACING_BACK && flashMode == FlashMode.ON &&
-            fastFlash && shotMode != ShootMode.NIGHT && camera?.cameraInfo?.hasFlashUnit() == true
-        val frontFlash = facing == CameraSelector.LENS_FACING_FRONT && flashMode == FlashMode.ON &&
-            shotMode != ShootMode.NIGHT
-        val live = livePhotoClip && liveSupported && ring.count() >= 8 && shotMode != ShootMode.NIGHT
+
+        // Flash ala iPhone:
+        //  • belakang: torch menyala sebagai pre-flash, tunggu exposure stabil, jepret, torch MATI begitu frame terambil
+        //  • depan: layar jadi putih hangat (Retina Flash) + kecerahan penuh
+        //  • AUTO benar-benar menilai gelap/terang (depan dan belakang). Night tidak memakai flash.
+        val wantFlash = shotMode != ShootMode.NIGHT &&
+            (flashMode == FlashMode.ON || (flashMode == FlashMode.AUTO && sceneIsDark()))
+        val backFlash = facing == CameraSelector.LENS_FACING_BACK && wantFlash && fastFlash &&
+            camera?.cameraInfo?.hasFlashUnit() == true
+        val frontFlash = facing == CameraSelector.LENS_FACING_FRONT && wantFlash
+        val live = livePhotoClip && liveSupported && ring.count() >= 10 && shotMode != ShootMode.NIGHT
         val frameCount = if (shotMode == ShootMode.NIGHT) 4 else 1
         val nightStrength = activeConfig.validated().nightStrength
 
-        // batas piksel per kelas perangkat → HP entry tidak kehabisan memori di sensor beresolusi besar
+        // Batas piksel untuk jalur yang memakai Bitmap (filter / portrait / night): 26 MP ARGB ≈ 104 MB per salinan
+        // dan berisiko OOM, jadi batasnya dijaga. Foto polos tanpa filter memakai jalur "raw" dan tetap resolusi penuh.
         val cap = when (tier) {
             PerfTier.LOW -> 8_000_000L
             PerfTier.MID -> 13_000_000L
@@ -2246,12 +2641,16 @@ private fun LumaCameraApp() {
         scope.launch {
             busy = true
             if (backFlash) {
-                camera?.cameraControl?.enableTorch(true)   // nyala cepat agar AE menyesuaikan
-                delay(110)
+                aeSettled.set(false)
+                camera?.cameraControl?.enableTorch(true)      // pre-flash
+                delay(90)
+                withTimeoutOrNull(700) { while (!aeSettled.get()) delay(15) }
             }
             if (frontFlash) {
+                aeSettled.set(false)
                 screenFlash = true
-                delay(220)
+                delay(120)
+                withTimeoutOrNull(600) { while (!aeSettled.get()) delay(15) }
             }
             flashTarget = if (backFlash || frontFlash) .95f else .5f
 
@@ -2286,6 +2685,17 @@ private fun LumaCameraApp() {
 
             if (shots.size != frameCount) {
                 status = "${tr("FOTO GAGAL", "PHOTO FAILED")}: $errorCode"
+                busy = false
+                return@launch
+            }
+
+            // Jalur resolusi penuh: foto polos (PHOTO/HD, tanpa filter, tanpa crop) disimpan apa adanya
+            val raw = frameCount == 1 &&
+                (shotMode == ShootMode.PHOTO || shotMode == ShootMode.HD) &&
+                isNeutralLook(filter, activeConfig) &&
+                withContext(Dispatchers.Default) { isFullFrame(shots[0]) }
+            if (raw) {
+                finishPhotoRaw(shots[0], if (live) markNs else null, shotMode)
                 busy = false
                 return@launch
             }
@@ -2695,6 +3105,7 @@ private fun LumaCameraApp() {
                                     val i = videoQualities.indexOf(quality)
                                     if (videoQualities.isNotEmpty()) {
                                         quality = videoQualities[(i + 1) % videoQualities.size]
+                                        qualityPicked = true
                                     }
                                 }) {
                                     Text("$quality · 30", color = IosYellow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
@@ -2722,6 +3133,16 @@ private fun LumaCameraApp() {
                             Modifier.align(Alignment.CenterEnd),
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
+                            // Tombol LIVE di bar atas (seperti iPhone)
+                            if (mode == ShootMode.PHOTO || mode == ShootMode.PORTRAIT || mode == ShootMode.HD) {
+                                GlassPill(Modifier, { toggleLive() }) {
+                                    Icon(
+                                        Icons.Default.MotionPhotosOn, null,
+                                        tint = if (livePhotoClip) IosYellow else Color.White,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                }
+                            }
                             val flashOn = if (mode == ShootMode.VIDEO) torch else flashMode != FlashMode.OFF
                             GlassPill(Modifier, { onFlashClick() }) {
                                 Icon(
@@ -2883,7 +3304,8 @@ private fun LumaCameraApp() {
                         Box(Modifier.fillMaxSize().background(Color.White.copy(alpha = flashAlpha)))
                     }
                     if (screenFlash) {
-                        Box(Modifier.fillMaxSize().background(Color.White))
+                        // Retina Flash: putih hangat, bukan putih murni
+                        Box(Modifier.fillMaxSize().background(Color(0xFFFFF1DC)))
                     }
 
                     // ===== MENU PANEL (liquid glass, on/off beranimasi) =====
@@ -2939,10 +3361,7 @@ private fun LumaCameraApp() {
                                                     modifier = Modifier.size(22.dp)
                                                 )
                                             }
-                                            MenuItem("LIVE", livePhotoClip, 1, {
-                                                if (liveSupported) livePhotoClip = !livePhotoClip
-                                                else status = tr("LIVE TIDAK DIDUKUNG", "LIVE NOT SUPPORTED")
-                                            }) {
+                                            MenuItem("LIVE", livePhotoClip, 1, { toggleLive() }) {
                                                 Icon(
                                                     Icons.Default.MotionPhotosOn, null,
                                                     tint = if (livePhotoClip) IosYellow else Color.White,
@@ -3093,7 +3512,10 @@ private fun LumaCameraApp() {
 
                                     SettingSwitch(
                                         tr("Flash kilat", "Fast flash"),
-                                        tr("Flash ON berkedip singkat saat shutter ditekan lalu mati, baru gambar diproses", "Flash ON blinks briefly when the shutter is pressed, then the photo is processed"),
+                                        tr(
+                                            "Ala iPhone: flash menyala sebagai pre-flash sampai exposure stabil, lalu mati begitu foto terambil. Depan memakai layar putih hangat.",
+                                            "iPhone-style: pre-flash until exposure settles, then off as soon as the photo is captured. Front uses a warm white screen."
+                                        ),
                                         fastFlash
                                     ) {
                                         fastFlash = it
@@ -3149,7 +3571,10 @@ private fun LumaCameraApp() {
                                         videoQualities.forEach {
                                             FilterChip(
                                                 selected = quality == it,
-                                                onClick = { quality = it },
+                                                onClick = {
+                                                    quality = it
+                                                    qualityPicked = true
+                                                },
                                                 label = { Text(it) },
                                                 enabled = !isRecording
                                             )
@@ -3188,7 +3613,7 @@ private fun LumaCameraApp() {
                                         diagnosticsOpen = true
                                     }) { Text(tr("SCAN KOMPATIBILITAS PERANGKAT", "SCAN DEVICE COMPATIBILITY")) }
 
-                                    Text("Luma Camera v1.8", fontWeight = FontWeight.Bold)
+                                    Text("Luma Camera v1.9", fontWeight = FontWeight.Bold)
                                     Text("Developer: Oktaa", fontSize = 12.sp)
                                 }
                             },
