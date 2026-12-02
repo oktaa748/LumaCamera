@@ -114,6 +114,8 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.addOutline
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
@@ -122,7 +124,6 @@ import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.drawOutline
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
@@ -217,6 +218,7 @@ private fun Modifier.liquidGlass(
         .drawWithContent {
             drawContent()
             val outline = shape.createOutline(size, layoutDirection, this)
+            val outlinePath = Path().apply { addOutline(outline) }
             val diag = Offset(size.width, size.height)
 
             // pantulan cahaya lembut di bagian atas
@@ -227,8 +229,8 @@ private fun Modifier.liquidGlass(
                 )
             )
             // pendar tepi bagian dalam (kesan ketebalan kaca)
-            drawOutline(
-                outline,
+            drawPath(
+                outlinePath,
                 Brush.linearGradient(
                     0f to Color.White.copy(.55f * light),
                     .5f to Color.Transparent,
@@ -239,8 +241,8 @@ private fun Modifier.liquidGlass(
                 style = Stroke(width = 10.dp.toPx())
             )
             // tepi spekular tajam: terang di sudut kiri-atas dan kanan-bawah, redup di tengah
-            drawOutline(
-                outline,
+            drawPath(
+                outlinePath,
                 Brush.linearGradient(
                     0f to Color.White.copy(.95f * light),
                     .28f to Color.White.copy(.12f),
