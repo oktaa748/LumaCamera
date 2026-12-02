@@ -87,6 +87,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
@@ -307,8 +308,54 @@ private enum class PhotoFilter(val title: String, val matrix: FloatArray) {
     NOIR("Noir", styleMatrix(0f, 1.38f, lift = -14f))
 }
 
-/** Matriks warna final (filter + saturasi/kontras/temperatur dari config). Dipakai preview DAN hasil foto. */
-private fun lookMatrix(filter: PhotoFilter, config: LumaConfig): ColorMatrix {
+// ───────────────────────── Color palette ala iPhone (Photographic Styles) ─────────────────────────
+
+/** Gaya dasar: saturasi, kontras, serta posisi awal titik di palet (tone = naik/turun, warmth = kiri/kanan). */
+private enum class PhotoStyle(
+    val title: String,
+    val sat: Float,
+    val con: Float,
+    val tone0: Float,
+    val warmth0: Float
+) {
+    STANDARD("Standard", 1f, 1f, 0f, 0f),
+    RICH("Rich Contrast", 1.08f, 1.18f, -.3f, 0f),
+    VIBRANT("Vibrant", 1.35f, 1.05f, .15f, 0f),
+    WARM("Warm", 1.05f, 1.03f, 0f, .6f),
+    COOL("Cool", 1.05f, 1.03f, 0f, -.6f)
+}
+
+/** tone: -1 (gelap, kontras) … +1 (terang, lembut). warmth: -1 (biru/dingin) … +1 (oranye/hangat). */
+private data class ColorPalette(
+    val style: PhotoStyle = PhotoStyle.STANDARD,
+    val tone: Float = 0f,
+    val warmth: Float = 0f
+) {
+    val neutral: Boolean
+        get() = style == PhotoStyle.STANDARD && abs(tone) < .001f && abs(warmth) < .001f
+}
+
+private fun paletteMatrix(p: ColorPalette): ColorMatrix {
+    val m = ColorMatrix()
+    m.setSaturation(p.style.sat)
+    val c = p.style.con * (1f - p.tone * .12f)
+    val off = 128f * (1f - c) + p.tone * 18f
+    val w = p.warmth
+    m.postConcat(
+        ColorMatrix(
+            floatArrayOf(
+                c, 0f, 0f, 0f, off + w * 10f,
+                0f, c, 0f, 0f, off + w * 2f,
+                0f, 0f, c, 0f, off - w * 10f,
+                0f, 0f, 0f, 1f, 0f
+            )
+        )
+    )
+    return m
+}
+
+/** Matriks warna final (filter + config + palette). Dipakai preview DAN hasil foto. */
+private fun lookMatrix(filter: PhotoFilter, config: LumaConfig, pal: ColorPalette = ColorPalette()): ColorMatrix {
     val m = ColorMatrix(filter.matrix)
     m.postConcat(ColorMatrix().apply { setSaturation(config.saturation) })
     val c = config.contrast
@@ -323,12 +370,14 @@ private fun lookMatrix(filter: PhotoFilter, config: LumaConfig): ColorMatrix {
             )
         )
     )
+    if (!pal.neutral) m.postConcat(paletteMatrix(pal))
     return m
 }
 
-private fun isNeutralLook(filter: PhotoFilter, config: LumaConfig): Boolean =
+private fun isNeutralLook(filter: PhotoFilter, config: LumaConfig, pal: ColorPalette = ColorPalette()): Boolean =
     filter == PhotoFilter.ORIGINAL && abs(config.saturation - 1f) < .001f &&
-        abs(config.contrast - 1f) < .001f && abs(config.temperature) < .001f && abs(config.tint) < .001f
+        abs(config.contrast - 1f) < .001f && abs(config.temperature) < .001f && abs(config.tint) < .001f &&
+        pal.neutral
 
 // ───────────────────────── Lensa ─────────────────────────
 
@@ -1760,6 +1809,25 @@ private fun LumaCameraApp() {
     var qualityPicked by remember { mutableStateOf(false) }   // false = otomatis pakai kualitas video tertinggi
     var videoQualities by remember { mutableStateOf(listOf("1080p", "720p")) }
     var filter by remember { mutableStateOf(PhotoFilter.ORIGINAL) }
+
+    // Color palette ala iPhone: gaya + Tone + Warmth (disimpan, dipulihkan saat aplikasi dibuka lagi)
+    var pStyle by remember {
+        mutableStateOf(
+            runCatching { PhotoStyle.valueOf(prefs.getString("p_style", "STANDARD") ?: "STANDARD") }
+                .getOrDefault(PhotoStyle.STANDARD)
+        )
+    }
+    var pTone by remember { mutableFloatStateOf(prefs.getFloat("p_tone", 0f)) }
+    var pWarmth by remember { mutableFloatStateOf(prefs.getFloat("p_warmth", 0f)) }
+    val palette = ColorPalette(pStyle, pTone, pWarmth)
+    LaunchedEffect(pStyle, pTone, pWarmth) {
+        delay(400)
+        prefs.edit()
+            .putString("p_style", pStyle.name)
+            .putFloat("p_tone", pTone)
+            .putFloat("p_warmth", pWarmth)
+            .apply()
+    }
     var perfMode by remember { mutableStateOf(prefs.getString("perf_mode", "auto") ?: "auto") }
     val tier = remember(perfMode) {
         when (perfMode) {
@@ -2313,12 +2381,12 @@ private fun LumaCameraApp() {
     }
 
     // Filter tampil langsung di preview (matriks yang sama dengan yang dipakai untuk hasil foto)
-    LaunchedEffect(filter, activeConfig) {
+    LaunchedEffect(filter, activeConfig, palette) {
         try {
-            if (isNeutralLook(filter, activeConfig)) {
+            if (isNeutralLook(filter, activeConfig, palette)) {
                 previewView.setLayerType(android.view.View.LAYER_TYPE_NONE, null)
             } else {
-                val p = Paint().apply { colorFilter = ColorMatrixColorFilter(lookMatrix(filter, activeConfig)) }
+                val p = Paint().apply { colorFilter = ColorMatrixColorFilter(lookMatrix(filter, activeConfig, palette)) }
                 previewView.setLayerType(android.view.View.LAYER_TYPE_HARDWARE, p)
             }
         } catch (_: Exception) {
@@ -2509,10 +2577,11 @@ private fun LumaCameraApp() {
         val cfg = activeConfig.validated()
         val focus = focusFrac
         val ap = apertureIdx
+        val pal = palette
 
         val result: Pair<ByteArray, Bitmap>? = withContext(Dispatchers.Default) {
             try {
-                val looked = renderLook(source, lookMatrix(flt, cfg))
+                val looked = renderLook(source, lookMatrix(flt, cfg, pal))
                 source.recycle()
                 val finalBmp = when (shotMode) {
                     ShootMode.PORTRAIT -> portraitBlur(looked, focus.first, focus.second, ap)
@@ -2704,7 +2773,7 @@ private fun LumaCameraApp() {
             // Jalur resolusi penuh: foto polos (PHOTO/HD, tanpa filter, tanpa crop) disimpan apa adanya
             val raw = frameCount == 1 &&
                 (shotMode == ShootMode.PHOTO || shotMode == ShootMode.HD) &&
-                isNeutralLook(filter, activeConfig) &&
+                isNeutralLook(filter, activeConfig, palette) &&
                 withContext(Dispatchers.Default) { isFullFrame(shots[0]) }
             if (raw) {
                 finishPhotoRaw(shots[0], if (live) markNs else null, shotMode)
@@ -2908,10 +2977,10 @@ private fun LumaCameraApp() {
                     // ===== BEZEL BLUR (di luar bingkai 3:4) =====
                     val frame = liveFrame
                     // filter yang sama dengan preview, supaya bezel blur tidak berbeda warna
-                    val bezelTint = remember(filter, activeConfig) {
-                        if (isNeutralLook(filter, activeConfig)) null
+                    val bezelTint = remember(filter, activeConfig, palette) {
+                        if (isNeutralLook(filter, activeConfig, palette)) null
                         else androidx.compose.ui.graphics.ColorFilter.colorMatrix(
-                            androidx.compose.ui.graphics.ColorMatrix(lookMatrix(filter, activeConfig).array)
+                            androidx.compose.ui.graphics.ColorMatrix(lookMatrix(filter, activeConfig, palette).array)
                         )
                     }
                     if (glass && !full && frame != null) {
@@ -3416,10 +3485,19 @@ private fun LumaCameraApp() {
                                             }
                                         }
 
-                                        MenuItem("ASPECT", false, 6, {
-                                            if (!isRecording) ratio = if (ratio == "3:4") "9:16" else "3:4"
-                                        }) {
-                                            Text(ratio, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                            MenuItem("PALETTE", !palette.neutral, 6, { menuPage = "palette" }) {
+                                                Icon(
+                                                    Icons.Default.ColorLens, null,
+                                                    tint = if (!palette.neutral) IosYellow else Color.White,
+                                                    modifier = Modifier.size(22.dp)
+                                                )
+                                            }
+                                            MenuItem("ASPECT", false, 7, {
+                                                if (!isRecording) ratio = if (ratio == "3:4") "9:16" else "3:4"
+                                            }) {
+                                                Text(ratio, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                                            }
                                         }
                                     } else {
                                         Text(
@@ -3452,6 +3530,24 @@ private fun LumaCameraApp() {
                                                     modifier = Modifier.padding(horizontal = 12.dp)
                                                 )
                                             }
+
+                                            "palette" -> PalettePad(
+                                                palette = palette,
+                                                en = en,
+                                                onStyle = { s ->
+                                                    pStyle = s
+                                                    pTone = s.tone0
+                                                    pWarmth = s.warmth0
+                                                },
+                                                onPad = { t, w ->
+                                                    pTone = t
+                                                    pWarmth = w
+                                                },
+                                                onReset = {
+                                                    pTone = pStyle.tone0
+                                                    pWarmth = pStyle.warmth0
+                                                }
+                                            )
 
                                             "filter" -> Row(
                                                 Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
@@ -4009,6 +4105,97 @@ private fun ZoomStops(
                     style = shadow
                 )
             }
+        }
+    }
+}
+
+/**
+ * Palet ala iPhone: pilih gaya, lalu geser titik di kotak. Kiri-kanan = Warmth (biru ↔ oranye),
+ * atas-bawah = Tone (terang ↔ gelap/kontras). Preview berubah langsung saat digeser.
+ */
+@Composable
+private fun PalettePad(
+    palette: ColorPalette,
+    en: Boolean,
+    onStyle: (PhotoStyle) -> Unit,
+    onPad: (tone: Float, warmth: Float) -> Unit,
+    onReset: () -> Unit
+) {
+    val onPadNow by rememberUpdatedState(onPad)
+    Column(
+        Modifier.fillMaxWidth(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            PhotoStyle.values().forEach { s ->
+                FilterChip(
+                    selected = palette.style == s,
+                    onClick = { onStyle(s) },
+                    label = { Text(s.title, fontSize = 12.sp) }
+                )
+            }
+        }
+
+        BoxWithConstraints(Modifier.size(180.dp).clip(RoundedCornerShape(18.dp))) {
+            val wPx = with(LocalDensity.current) { maxWidth.toPx() }
+            val hPx = with(LocalDensity.current) { maxHeight.toPx() }
+            fun setFrom(x: Float, y: Float) {
+                val w = ((x / wPx) * 2f - 1f).coerceIn(-1f, 1f)
+                val t = (1f - (y / hPx) * 2f).coerceIn(-1f, 1f)
+                onPadNow(t, w)
+            }
+            Canvas(
+                Modifier.fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectDragGestures(
+                            onDragStart = { setFrom(it.x, it.y) },
+                            onDrag = { change, _ ->
+                                change.consume()
+                                setFrom(change.position.x, change.position.y)
+                            }
+                        )
+                    }
+                    .pointerInput(Unit) { detectTapGestures { setFrom(it.x, it.y) } }
+            ) {
+                drawRect(
+                    Brush.horizontalGradient(
+                        listOf(Color(0xFF4F8DF7), Color(0xFF8E8E93), Color(0xFFFF9F43))
+                    )
+                )
+                drawRect(
+                    Brush.verticalGradient(
+                        listOf(Color.White.copy(.55f), Color.Transparent, Color.Black.copy(.55f))
+                    )
+                )
+                drawLine(Color.White.copy(.25f), Offset(size.width / 2f, 0f), Offset(size.width / 2f, size.height), 1f)
+                drawLine(Color.White.copy(.25f), Offset(0f, size.height / 2f), Offset(size.width, size.height / 2f), 1f)
+                val c = Offset(
+                    (palette.warmth + 1f) / 2f * size.width,
+                    (1f - palette.tone) / 2f * size.height
+                )
+                drawCircle(Color.White, radius = 14.dp.toPx(), center = c, style = Stroke(3.dp.toPx()))
+                drawCircle(Color.White, radius = 4.dp.toPx(), center = c)
+            }
+        }
+
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "${if (en) "Tone" else "Nada"} ${(palette.tone * 100f).roundToInt()}",
+                color = Color.White, fontSize = 11.sp
+            )
+            Text(
+                "${if (en) "Warmth" else "Kehangatan"} ${(palette.warmth * 100f).roundToInt()}",
+                color = Color.White, fontSize = 11.sp
+            )
+            TextButton(onClick = onReset) { Text("RESET", color = IosYellow, fontSize = 11.sp) }
         }
     }
 }
