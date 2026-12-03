@@ -205,13 +205,13 @@ private fun Modifier.liquidGlass(
     return this
         .clip(shape)
         // badan kaca: hampir bening, sedikit peredam saja supaya ikon/teks tetap terbaca
-        .background(Color.Black.copy(alpha = dark * .7f))
+        .background(Color.Black.copy(alpha = dark * .22f))
         .background(
             Brush.verticalGradient(
                 listOf(
-                    Color.White.copy(.10f * light),
-                    Color.White.copy(.02f * light),
-                    Color.White.copy(.07f * light)
+                    Color.White.copy(.17f * light),
+                    Color.White.copy(.015f * light),
+                    Color.White.copy(.045f * light)
                 )
             )
         )
@@ -224,7 +224,7 @@ private fun Modifier.liquidGlass(
             // pantulan cahaya lembut di bagian atas
             drawRect(
                 Brush.verticalGradient(
-                    listOf(Color.White.copy(.20f * light), Color.Transparent),
+                    listOf(Color.White.copy(.30f * light), Color.Transparent),
                     endY = size.height * .45f
                 )
             )
@@ -237,8 +237,8 @@ private fun Modifier.liquidGlass(
                     1f to Color.White.copy(.35f * light),
                     start = Offset.Zero, end = diag
                 ),
-                alpha = .35f,
-                style = Stroke(width = 10.dp.toPx())
+                alpha = .24f,
+                style = Stroke(width = 6.dp.toPx())
             )
             // tepi spekular tajam: terang di sudut kiri-atas dan kanan-bawah, redup di tengah
             drawPath(
@@ -250,7 +250,7 @@ private fun Modifier.liquidGlass(
                     1f to Color.White.copy(.65f * light),
                     start = Offset.Zero, end = diag
                 ),
-                style = Stroke(width = 2.6.dp.toPx())
+                style = Stroke(width = 1.8.dp.toPx())
             )
         }
 }
@@ -1822,6 +1822,11 @@ private fun LumaCameraApp() {
     var diagnosticsOpen by remember { mutableStateOf(false) }
     var menuOpen by remember { mutableStateOf(false) }
     var menuPage by remember { mutableStateOf("main") }
+    var topShowLive by remember { mutableStateOf(prefs.getBoolean("top_live", true)) }
+    var topShowFlash by remember { mutableStateOf(prefs.getBoolean("top_flash", true)) }
+    var topShowFilter by remember { mutableStateOf(prefs.getBoolean("top_filter", false)) }
+    var topShowPalette by remember { mutableStateOf(prefs.getBoolean("top_palette", false)) }
+    var zoomSliderOpen by remember { mutableStateOf(false) }
     var livePhotoClip by remember { mutableStateOf(false) }
     var liveSupported by remember { mutableStateOf(true) }
     var focusLocked by remember { mutableStateOf(false) }
@@ -1958,7 +1963,7 @@ private fun LumaCameraApp() {
     val liveAdjust = menuOpen && menuPage != "main"
 
     val blurR by animateDpAsState(
-        if (menuOpen && !liveAdjust && !glass) 14.dp else 0.dp, tween(350), label = "blur"
+        0.dp, tween(350), label = "blur"
     )
     val dimA by animateFloatAsState(
         if (menuOpen && !liveAdjust) .18f else 0f, tween(300), label = "dim"
@@ -3019,35 +3024,14 @@ private fun LumaCameraApp() {
                     // yang dibagi rata: preview → shutter → mode → tepi bawah berjarak sama.
                     val previewTop = if (full) 0.dp else topInset + 52.dp
                     val bottomAreaH = (maxHeight - previewTop - previewH).coerceAtLeast(170.dp)
-                    val fancyBlur = tier != PerfTier.LOW && Build.VERSION.SDK_INT >= 31
-
-                    // ===== BEZEL BLUR (di luar bingkai 3:4) =====
-                    val frame = liveFrame
-                    // filter yang sama dengan preview, supaya bezel blur tidak berbeda warna
-                    val bezelTint = remember(filter, activeConfig, palette) {
-                        if (isNeutralLook(filter, activeConfig, palette)) null
-                        else androidx.compose.ui.graphics.ColorFilter.colorMatrix(
-                            androidx.compose.ui.graphics.ColorMatrix(lookMatrix(filter, activeConfig, palette).array)
-                        )
-                    }
-                    if (glass && !full && frame != null) {
-                        Image(
-                            bitmap = frame.asImageBitmap(),
-                            contentDescription = null,
-                            contentScale = ContentScale.Crop,
-                            colorFilter = bezelTint,
-                            filterQuality = FilterQuality.High,
-                            modifier = Modifier.fillMaxSize()
-                                .then(if (fancyBlur) Modifier.blur(16.dp) else Modifier)
-                        )
-                        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .45f)))
-                    }
+                    // Bezel Xiaomi-style: latar hitam bersih, tanpa snapshot/blur di area pinggir.
+                    // Liquid Glass tetap dipakai khusus pada tombol kontrol.
 
                     // ===== PREVIEW =====
                     val previewModifier = if (full) Modifier.fillMaxSize()
                     else Modifier.padding(top = previewTop).fillMaxWidth().aspectRatio(3f / 4f)
 
-                    Box(previewModifier.clip(RoundedCornerShape(if (full) 0.dp else 24.dp))) {
+                    Box(previewModifier.clip(RoundedCornerShape(0.dp))) {
                         Box(Modifier.fillMaxSize().blur(blurR)) {
                             AndroidView(
                                 factory = { previewView },
@@ -3171,6 +3155,7 @@ private fun LumaCameraApp() {
                                 zoomValue = { zoomAnim.value },
                                 comma = !en,
                                 onTapStop = { f ->
+                                    zoomSliderOpen = false
                                     if (macroOn) {
                                         macroOn = false
                                         macroUsesCam = false
@@ -3178,6 +3163,7 @@ private fun LumaCameraApp() {
                                     zoomByTap = true
                                     zoom = f.coerceIn(userMin, userMax)
                                 },
+                                onLongPressStop = { zoomSliderOpen = true },
                                 onDrag = { dx ->
                                     if (userMax > userMin) {
                                         zoomByTap = false
@@ -3186,6 +3172,38 @@ private fun LumaCameraApp() {
                                 },
                                 modifier = Modifier.align(Alignment.Center)
                             )
+                            if (zoomSliderOpen) {
+                                Column(
+                                    Modifier.align(Alignment.BottomCenter)
+                                        .padding(bottom = if (full) 244.dp else 58.dp)
+                                        .fillMaxWidth(.72f)
+                                        .liquidGlass(RoundedCornerShape(14.dp), dark = .58f)
+                                        .padding(horizontal = 14.dp, vertical = 8.dp),
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(
+                                            String.format(Locale.US, "%.1fx", zoom),
+                                            color = IosYellow, fontSize = 14.sp, fontWeight = FontWeight.Bold
+                                        )
+                                        Spacer(Modifier.weight(1f))
+                                        Text(
+                                            "×", color = Color.White.copy(.8f), fontSize = 20.sp,
+                                            modifier = Modifier.clickable { zoomSliderOpen = false }.padding(horizontal = 4.dp)
+                                        )
+                                    }
+                                    Slider(
+                                        value = zoom.coerceIn(userMin, userMax),
+                                        onValueChange = {
+                                            zoomByTap = false
+                                            zoom = it.coerceIn(userMin, userMax)
+                                        },
+                                        valueRange = userMin..userMax,
+                                        enabled = userMax > userMin
+                                    )
+                                }
+                            }
                         }
 
                         if (countdown > 0) {
@@ -3262,7 +3280,7 @@ private fun LumaCameraApp() {
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             // Tombol LIVE di bar atas (seperti iPhone)
-                            if (mode == ShootMode.PHOTO || mode == ShootMode.PORTRAIT || mode == ShootMode.HD) {
+                            if (topShowLive && (mode == ShootMode.PHOTO || mode == ShootMode.PORTRAIT || mode == ShootMode.HD)) {
                                 GlassPill(Modifier, { toggleLive() }) {
                                     Icon(
                                         Icons.Default.MotionPhotosOn, null,
@@ -3272,7 +3290,19 @@ private fun LumaCameraApp() {
                                 }
                             }
                             val flashOn = if (mode == ShootMode.VIDEO) torch else flashMode != FlashMode.OFF
-                            GlassPill(Modifier, { onFlashClick() }) {
+                            if (topShowFilter) GlassPill(Modifier, {
+                                menuPage = "filter"
+                                menuOpen = true
+                            }) {
+                                Icon(Icons.Default.Filter, null, tint = if (filter != PhotoFilter.ORIGINAL) IosYellow else Color.White, modifier = Modifier.size(16.dp))
+                            }
+                            if (topShowPalette) GlassPill(Modifier, {
+                                menuPage = "palette"
+                                menuOpen = true
+                            }) {
+                                Icon(Icons.Default.ColorLens, null, tint = if (!palette.neutral) IosYellow else Color.White, modifier = Modifier.size(16.dp))
+                            }
+                            if (topShowFlash) GlassPill(Modifier, { onFlashClick() }) {
                                 Icon(
                                     when {
                                         mode == ShootMode.VIDEO && torch -> Icons.Default.FlashOn
@@ -3463,7 +3493,7 @@ private fun LumaCameraApp() {
                             Modifier.fillMaxWidth()
                                 .navigationBarsPadding()
                                 .padding(horizontal = 14.dp, vertical = 14.dp)
-                                .liquidGlass(RoundedCornerShape(34.dp), dark = if (menuPage == "main") .50f else .38f, light = .75f)
+                                .liquidGlass(RoundedCornerShape(16.dp), dark = if (menuPage == "main") .34f else .28f, light = .85f)
                                 .pointerInput(Unit) { detectTapGestures { } }
                                 .padding(horizontal = 12.dp, vertical = 18.dp)
                         ) {
@@ -3536,6 +3566,9 @@ private fun LumaCameraApp() {
                                                     modifier = Modifier.size(22.dp)
                                                 )
                                             }
+                                            MenuItem("TOP BAR", false, 8, { menuPage = "topbar" }) {
+                                                Icon(Icons.Default.Tune, null, tint = Color.White, modifier = Modifier.size(22.dp))
+                                            }
                                             MenuItem("ASPECT", false, 7, {
                                                 if (!isRecording) ratio = if (ratio == "3:4") "9:16" else "3:4"
                                             }) {
@@ -3554,6 +3587,24 @@ private fun LumaCameraApp() {
                                         )
 
                                         when (page) {
+                                            "topbar" -> {
+                                                Text(
+                                                    tr("PILIH KONTROL DI BAGIAN ATAS", "CHOOSE TOP BAR CONTROLS"),
+                                                    color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold
+                                                )
+                                                TopBarToggle("LIVE PHOTO", topShowLive) {
+                                                    topShowLive = it; prefs.edit().putBoolean("top_live", it).apply()
+                                                }
+                                                TopBarToggle("FLASH", topShowFlash) {
+                                                    topShowFlash = it; prefs.edit().putBoolean("top_flash", it).apply()
+                                                }
+                                                TopBarToggle("FILTER", topShowFilter) {
+                                                    topShowFilter = it; prefs.edit().putBoolean("top_filter", it).apply()
+                                                }
+                                                TopBarToggle("PALETTE", topShowPalette) {
+                                                    topShowPalette = it; prefs.edit().putBoolean("top_palette", it).apply()
+                                                }
+                                            }
                                             "exposure" -> {
                                                 val range = camera?.cameraInfo?.exposureState?.exposureCompensationRange
                                                 val low = (range?.lower ?: -4).toFloat()
@@ -4099,6 +4150,7 @@ private fun ZoomStops(
     zoomValue: () -> Float,
     comma: Boolean,
     onTapStop: (Float) -> Unit,
+    onLongPressStop: (Float) -> Unit,
     onDrag: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -4133,7 +4185,12 @@ private fun ZoomStops(
             )
             Box(
                 Modifier.size(sz)
-                    .bounceClick { onTapStop(f) }
+                    .pointerInput(f) {
+                        detectTapGestures(
+                            onTap = { onTapStop(f) },
+                            onLongPress = { onLongPressStop(f) }
+                        )
+                    }
                     .clip(CircleShape)
                     .background(if (selected) Color(0x80000000) else Color.Transparent),
                 contentAlignment = Alignment.Center
@@ -4183,7 +4240,42 @@ private fun PalettePad(
             }
         }
 
-        BoxWithConstraints(Modifier.size(180.dp).clip(RoundedCornerShape(18.dp))) {
+        // Titik preset warna: satu sentuhan untuk warna netral, dingin, hangat, dan vivid.
+        val colorDots = listOf(
+            Triple("Neutral", 0f, 0f),
+            Triple("Cool", .05f, -.55f),
+            Triple("Warm", .02f, .55f),
+            Triple("Vivid", -.08f, .05f),
+            Triple("Soft", .28f, .08f)
+        )
+        Row(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            colorDots.forEachIndexed { index, preset ->
+                val dotColor = when (index) {
+                    0 -> Color(0xFFE8E8E8)
+                    1 -> Color(0xFF5B9BFF)
+                    2 -> Color(0xFFFFA45E)
+                    3 -> Color(0xFFB77BFF)
+                    else -> Color(0xFF8ED6B2)
+                }
+                Box(
+                    Modifier.padding(horizontal = 7.dp).size(24.dp)
+                        .clip(CircleShape)
+                        .background(dotColor)
+                        .border(
+                            if (abs(palette.tone - preset.second) < .04f && abs(palette.warmth - preset.third) < .08f) 2.dp else 1.dp,
+                            if (abs(palette.tone - preset.second) < .04f && abs(palette.warmth - preset.third) < .08f) Color.White else Color.White.copy(.35f),
+                            CircleShape
+                        )
+                        .clickable { onPad(preset.second, preset.third) }
+                )
+            }
+        }
+
+        BoxWithConstraints(Modifier.size(180.dp).clip(RoundedCornerShape(4.dp))) {
             val wPx = with(LocalDensity.current) { maxWidth.toPx() }
             val hPx = with(LocalDensity.current) { maxHeight.toPx() }
             fun setFrom(x: Float, y: Float) {
@@ -4240,6 +4332,23 @@ private fun PalettePad(
             )
             TextButton(onClick = onReset) { Text("RESET", color = IosYellow, fontSize = 11.sp) }
         }
+    }
+}
+
+@Composable
+private fun TopBarToggle(
+    title: String,
+    checked: Boolean,
+    onChange: (Boolean) -> Unit
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .clickable { onChange(!checked) }
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(title, color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        Switch(checked = checked, onCheckedChange = onChange)
     }
 }
 
